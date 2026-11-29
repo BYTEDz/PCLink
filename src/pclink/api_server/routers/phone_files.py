@@ -902,40 +902,6 @@ async def unmount_phone_storage(request: Request, device_id: Optional[str] = Non
     return {"mounted": False, "drive": None, "platform": sys.platform}
 
 
-@dav_router.api_route(
-    "/{device_id}",
-    methods=[
-        "GET",
-        "HEAD",
-        "PUT",
-        "DELETE",
-        "PROPFIND",
-        "PROPPATCH",
-        "OPTIONS",
-        "MKCOL",
-        "MOVE",
-        "COPY",
-        "LOCK",
-        "UNLOCK",
-    ],
-)
-@dav_router.api_route(
-    "/{device_id}/{path:path}",
-    methods=[
-        "GET",
-        "HEAD",
-        "PUT",
-        "DELETE",
-        "PROPFIND",
-        "PROPPATCH",
-        "OPTIONS",
-        "MKCOL",
-        "MOVE",
-        "COPY",
-        "LOCK",
-        "UNLOCK",
-    ],
-)
 async def _forward_streaming_put(
     request: Request,
     url: str,
@@ -1014,6 +980,40 @@ async def _forward_streaming_put(
             feeder_task.cancel()
 
 
+@dav_router.api_route(
+    "/{device_id}",
+    methods=[
+        "GET",
+        "HEAD",
+        "PUT",
+        "DELETE",
+        "PROPFIND",
+        "PROPPATCH",
+        "OPTIONS",
+        "MKCOL",
+        "MOVE",
+        "COPY",
+        "LOCK",
+        "UNLOCK",
+    ],
+)
+@dav_router.api_route(
+    "/{device_id}/{path:path}",
+    methods=[
+        "GET",
+        "HEAD",
+        "PUT",
+        "DELETE",
+        "PROPFIND",
+        "PROPPATCH",
+        "OPTIONS",
+        "MKCOL",
+        "MOVE",
+        "COPY",
+        "LOCK",
+        "UNLOCK",
+    ],
+)
 async def native_webdav_mount(request: Request, device_id: str, path: str = ""):
     """Loopback-only WebDAV endpoint for native OS file managers (Explorer, gio, Dolphin)."""
     _ensure_loopback(request)

@@ -31,6 +31,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "auto_start": False,
     "auto_open_webui": True,
     "transfer_cleanup_threshold": 7,
+    "auto_mount_phone_files": False,
     "keyboard_layout": "auto",
     # Remote Access Tunnel settings (Decoupled & vendor-agnostic)
     "enable_remote_access": True,
