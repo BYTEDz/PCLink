@@ -257,18 +257,20 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           PRERELEASE_FLAG=""
+          RELEASE_TITLE="PCLink $TAG"
           if [[ "$TAG" =~ [0-9]+\.[0-9]+\.[0-9]+-.* ]] || [[ "$TAG" =~ (beta|alpha|rc) ]]; then
             PRERELEASE_FLAG="--prerelease"
+            RELEASE_TITLE="PCLink $TAG (Beta)"
           fi
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release $TAG already exists. Updating release notes and uploading assets..."
-            gh release edit "$TAG" --notes-file RELEASE_NOTES.md
+            gh release edit "$TAG" --title "$RELEASE_TITLE" --notes-file RELEASE_NOTES.md
             gh release upload "$TAG" --clobber ./artifacts/*/* ./artifacts/PKGBUILD SHA256SUMS.txt
           else
             echo "Creating new release $TAG..."
             gh release create "$TAG" ./artifacts/*/* ./artifacts/PKGBUILD SHA256SUMS.txt \
-              --title "PCLink $TAG" \
+              --title "$RELEASE_TITLE" \
               --notes-file RELEASE_NOTES.md \
               $PRERELEASE_FLAG
           fi
