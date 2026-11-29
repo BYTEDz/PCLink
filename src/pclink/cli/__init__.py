@@ -25,6 +25,7 @@ from .commands.devices import (
 )
 from .commands.config import config_group, service_group
 from .commands.repair import repair_group
+from .commands.send import send_command
 from .menu import launch_interactive_menu
 
 
@@ -59,6 +60,7 @@ cli.add_command(get_qr, name="qr")
 cli.add_command(get_qr, name="pair")
 cli.add_command(device_policy, name="policy")
 cli.add_command(update_perms, name="perms")
+cli.add_command(send_command, name="send")
 
 # Register command groups
 cli.add_command(device_group, name="device")

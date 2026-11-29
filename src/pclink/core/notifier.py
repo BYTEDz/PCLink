@@ -7,6 +7,7 @@ import logging
 import os
 import subprocess
 import sys
+from typing import Optional
 
 from .constants import APP_AUMID
 from .utils import resource_path
@@ -25,7 +26,13 @@ class BaseNotifier:
     def is_available(self) -> bool:
         return False
 
-    def show(self, title: str, message: str) -> bool:
+    def show(
+        self,
+        title: str,
+        message: str,
+        icon: Optional[str] = None,
+        replace_key: Optional[str] = None,
+    ) -> bool:
         return False
 
     def show_actionable(self, title: str, message: str, url: str) -> bool:
@@ -54,7 +61,13 @@ class WindowsNotifier(BaseNotifier):
     def is_available(self) -> bool:
         return self.available
 
-    def show(self, title: str, message: str) -> bool:
+    def show(
+        self,
+        title: str,
+        message: str,
+        icon: Optional[str] = None,
+        replace_key: Optional[str] = None,
+    ) -> bool:
         return self._send_toast(title, message, None)
 
     def show_actionable(self, title: str, message: str, url: str) -> bool:
@@ -91,6 +104,7 @@ class LinuxNotifier(BaseNotifier):
         super().__init__()
         self.available = False
         self.use_gi = False
+        self._active_notifications = {}
         self._ensure_dbus_env()
 
         try:
@@ -122,24 +136,42 @@ class LinuxNotifier(BaseNotifier):
     def is_available(self) -> bool:
         return self.available
 
-    def show(self, title: str, message: str) -> bool:
-        return self._dispatch(title, message, None)
+    def show(
+        self,
+        title: str,
+        message: str,
+        icon: Optional[str] = None,
+        replace_key: Optional[str] = None,
+    ) -> bool:
+        return self._dispatch(title, message, None, icon=icon, replace_key=replace_key)
 
     def show_actionable(self, title: str, message: str, url: str) -> bool:
         return self._dispatch(title, message, url)
 
-    def _dispatch(self, title: str, message: str, url: str | None) -> bool:
+    def _dispatch(
+        self,
+        title: str,
+        message: str,
+        url: Optional[str],
+        icon: Optional[str] = None,
+        replace_key: Optional[str] = None,
+    ) -> bool:
         if not self.available:
             return False
+        icon_arg = icon or (
+            str(self.icon_path) if self.icon_path else "dialog-information"
+        )
         if self.use_gi:
             try:
                 import webbrowser
 
-                n = self.Notify.Notification.new(
-                    title,
-                    message,
-                    str(self.icon_path) if self.icon_path else "dialog-information",
-                )
+                n = self._active_notifications.get(replace_key) if replace_key else None
+                if n is not None:
+                    n.update(title, message, icon_arg)
+                else:
+                    n = self.Notify.Notification.new(title, message, icon_arg)
+                    if replace_key:
+                        self._active_notifications[replace_key] = n
                 n.set_hint("desktop-entry", "pclink")
                 if url:
                     n.set_urgency(self.Notify.Urgency.CRITICAL)
@@ -154,7 +186,9 @@ class LinuxNotifier(BaseNotifier):
             except Exception as e:
                 log.error(f"gi notify failed: {e}")
                 self.use_gi = False  # fallback to binary next time
-                return self._dispatch(title, message, url)
+                return self._dispatch(
+                    title, message, url, icon=icon, replace_key=replace_key
+                )
         else:
             try:
                 cmd = [
@@ -163,11 +197,11 @@ class LinuxNotifier(BaseNotifier):
                     "PCLink",
                     "-u",
                     "critical" if url else "normal",
+                    "-i",
+                    icon_arg,
                     title,
                     message,
                 ]
-                if self.icon_path:
-                    cmd.extend(["-i", str(self.icon_path)])
                 subprocess.run(cmd, check=True, capture_output=True)
                 return True
             except Exception as e:

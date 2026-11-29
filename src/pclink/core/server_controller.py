@@ -11,6 +11,7 @@ import threading
 import time
 import traceback
 import webbrowser
+from typing import Optional
 
 import uvicorn
 from fastapi import APIRouter, FastAPI
@@ -71,6 +72,53 @@ def create_control_api(controller, shutdown_callback):
         from ..services.tunnel_service import tunnel_service
 
         return tunnel_service.get_status()
+
+    @router.get("/active-phone")
+    def get_active_phone(device_id: Optional[str] = None):
+        from ..api_server.ws_manager import mobile_manager
+        from ..core.device_manager import device_manager
+
+        devices = device_manager.get_all_devices()
+        online_devices = [
+            d
+            for d in devices
+            if d.is_approved
+            and d.current_ip
+            and d.device_id in mobile_manager.device_connections
+        ]
+
+        target = None
+        if device_id:
+            for d in online_devices:
+                if d.device_id == device_id or (
+                    d.device_name and d.device_name.lower() == device_id.lower()
+                ):
+                    target = d
+                    break
+        elif online_devices:
+            target = online_devices[0]
+
+        online_list = [
+            {
+                "device_id": d.device_id,
+                "device_name": d.device_name or d.device_id,
+                "ip": d.current_ip,
+                "api_key": d.api_key,
+            }
+            for d in online_devices
+        ]
+
+        if not target:
+            return {"connected": False, "devices": online_list}
+
+        return {
+            "connected": True,
+            "device_id": target.device_id,
+            "device_name": target.device_name or target.device_id,
+            "ip": target.current_ip,
+            "api_key": target.api_key,
+            "devices": online_list,
+        }
 
     control_app.include_router(router)
     return control_app
@@ -316,6 +364,12 @@ class ServerController:
             log.warning(
                 "WebUI setup not complete. Mobile API and discovery are disabled."
             )
+
+        from .context_menu import install_context_menus
+
+        threading.Thread(
+            target=install_context_menus, daemon=True, name="pclink-context-menu"
+        ).start()
 
         self._start_watchdog()
         self.status = "running"

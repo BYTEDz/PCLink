@@ -241,6 +241,9 @@ def setup():
         return
 
     if web_auth_manager.setup_password(password):
+        from ...core.context_menu import install_context_menus
+
+        install_context_menus()
         click.secho(
             _("\n✓ Administrator password established successfully!\n"),
             fg="green",
