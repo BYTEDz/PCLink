@@ -220,6 +220,8 @@ jobs:
     steps:
       - name: Check out PCLink
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Download PCLink build artifacts
         uses: actions/download-artifact@v4
@@ -236,14 +238,13 @@ jobs:
           cd artifacts
           find . -type f -exec sha256sum {} + | sort > ../SHA256SUMS.txt
 
-      - name: Extract Release Notes from CHANGELOG
+      - name: Generate Release Notes from Commits
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${{ github.ref_name }}"
-          VERSION="${TAG#v}"
-          NOTES=$(awk -v ver="$VERSION" 'BEGIN{p=0} /^## \['"$VERSION"'\]/{p=1;next} /^## \[/{p=0} p' CHANGELOG.md)
-          if [ -z "$NOTES" ]; then NOTES="See CHANGELOG.md for details."; fi
-          echo "$NOTES" > RELEASE_NOTES.md
           echo "TAG=$TAG" >> $GITHUB_ENV
+          python3 scripts/generate_release_notes.py --tag "$TAG" --output RELEASE_NOTES.md
 
       - name: Generate Dynamic PKGBUILD
         run: |
@@ -261,12 +262,13 @@ jobs:
           fi
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG already exists (created locally). Uploading assets only; leaving release notes untouched."
+            echo "Release $TAG already exists. Updating release notes and uploading assets..."
+            gh release edit "$TAG" --notes-file RELEASE_NOTES.md
             gh release upload "$TAG" --clobber ./artifacts/*/* ./artifacts/PKGBUILD SHA256SUMS.txt
           else
-            echo "Creating new release $TAG from CHANGELOG fallback..."
+            echo "Creating new release $TAG..."
             gh release create "$TAG" ./artifacts/*/* ./artifacts/PKGBUILD SHA256SUMS.txt \
-              --title "Release $TAG" \
+              --title "PCLink $TAG" \
               --notes-file RELEASE_NOTES.md \
               $PRERELEASE_FLAG
           fi
