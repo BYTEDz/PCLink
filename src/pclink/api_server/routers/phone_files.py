@@ -454,7 +454,13 @@ def _is_windows_drive_mounted(drive: str, expected_url: str) -> bool:
             timeout=5,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        return res.returncode == 0 and expected_url.rstrip("/") in res.stdout
+        if res.returncode != 0:
+            return False
+        parsed = urlparse(expected_url)
+        unc_path = parsed.path.rstrip("/").replace("/", "\\")
+        unc_suffix = f"@{parsed.port}\\DavWWWRoot{unc_path}"
+        out = res.stdout.lower()
+        return expected_url.rstrip("/").lower() in out or unc_suffix.lower() in out
     except Exception:
         return os.path.exists(f"{drive}\\")
 
@@ -501,9 +507,7 @@ def _mount_windows_drive(device_id: str, url: str, open_window: bool = True) -> 
                 subprocess.Popen(["explorer.exe", f"{drive}\\"])
             return {"mounted": True, "drive": drive, "url": url, "platform": "win32"}
 
-    err = _ensure_windows_webclient()
-    if err:
-        raise HTTPException(status_code=503, detail=err)
+    webclient_err = _ensure_windows_webclient()
 
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     res = subprocess.run(
@@ -515,6 +519,8 @@ def _mount_windows_drive(device_id: str, url: str, open_window: bool = True) -> 
     )
     if res.returncode != 0:
         detail = (res.stderr or res.stdout or "net use failed").strip()
+        if webclient_err:
+            detail = f"{detail} ({webclient_err})"
         raise HTTPException(status_code=502, detail=f"Failed to mount drive: {detail}")
 
     match = re.search(r"\b([A-Z]:)\b", res.stdout)
