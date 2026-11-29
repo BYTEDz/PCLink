@@ -387,6 +387,7 @@ def _build_proppatch_xml(href: str) -> bytes:
 
 def _pick_loopback_port(preferred: int = 38082) -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             s.bind(("127.0.0.1", preferred))
             return preferred
@@ -491,12 +492,13 @@ def _ensure_windows_webclient() -> Optional[str]:
         return f"Could not check Windows WebClient service: {exc}"
 
 
-def _mount_windows_drive(device_id: str, url: str) -> dict:
+def _mount_windows_drive(device_id: str, url: str, open_window: bool = True) -> dict:
     existing = _mounted_drives.get(device_id)
     if existing and existing.get("platform") == "win32":
         drive = existing.get("drive", "")
         if _is_windows_drive_mounted(drive, url):
-            subprocess.Popen(["explorer.exe", f"{drive}\\"])
+            if open_window:
+                subprocess.Popen(["explorer.exe", f"{drive}\\"])
             return {"mounted": True, "drive": drive, "url": url, "platform": "win32"}
 
     err = _ensure_windows_webclient()
@@ -519,7 +521,7 @@ def _mount_windows_drive(device_id: str, url: str) -> dict:
     drive = match.group(1) if match else ""
     info = {"mounted": True, "drive": drive, "url": url, "platform": "win32"}
     _mounted_drives[device_id] = info
-    if drive:
+    if open_window and drive:
         subprocess.Popen(["explorer.exe", f"{drive}\\"])
     return info
 
@@ -550,7 +552,9 @@ def _is_kde_desktop() -> bool:
     )
 
 
-def _update_kde_places(url: str, label: str, add: bool) -> None:
+def _update_kde_places(
+    url: str, label: str, add: bool, device_id: Optional[str] = None
+) -> None:
     """Add or remove a WebDAV bookmark in KDE Dolphin's Places sidebar."""
     places_file = os.path.expanduser("~/.local/share/user-places.xbel")
     if not os.path.exists(places_file):
@@ -566,10 +570,31 @@ def _update_kde_places(url: str, label: str, add: bool) -> None:
         tree = ET.parse(places_file)
         root = tree.getroot()
 
-        existing = [b for b in root.findall("bookmark") if b.get("href") == url]
+        device_suffix = f"/phone/dav/{device_id}/" if device_id else None
+        matching = [
+            b
+            for b in root.findall("bookmark")
+            if b.get("href") == url
+            or (
+                device_suffix
+                and (b.get("href") or "").startswith("webdav://127.0.0.1:")
+                and (b.get("href") or "").endswith(device_suffix)
+            )
+        ]
+
         if add:
-            if existing:
+            exact = [b for b in matching if b.get("href") == url]
+            stale = [b for b in matching if b not in exact]
+            for b in stale:
+                root.remove(b)
+            if len(exact) > 1:
+                for b in exact[1:]:
+                    root.remove(b)
+            if exact:
+                if stale or len(exact) > 1:
+                    tree.write(places_file, encoding="utf-8", xml_declaration=True)
                 return
+
             bm = ET.SubElement(root, "bookmark", {"href": url})
             title = ET.SubElement(bm, "title")
             title.text = label
@@ -586,9 +611,9 @@ def _update_kde_places(url: str, label: str, add: bool) -> None:
             sys_item = ET.SubElement(meta_kde, "isSystemItem")
             sys_item.text = "false"
         else:
-            if not existing:
+            if not matching:
                 return
-            for b in existing:
+            for b in matching:
                 root.remove(b)
 
         tree.write(places_file, encoding="utf-8", xml_declaration=True)
@@ -633,12 +658,13 @@ def _open_linux_url(url: str) -> None:
         )
 
 
-def _mount_linux_dav(device_id: str, port: int) -> dict:
+def _mount_linux_dav(device_id: str, port: int, open_window: bool = True) -> dict:
     label = _get_device_label(device_id)
     if _is_kde_desktop():
         webdav_url = f"webdav://127.0.0.1:{port}/phone/dav/{device_id}/"
-        _update_kde_places(webdav_url, label, add=True)
-        _open_linux_url(webdav_url)
+        _update_kde_places(webdav_url, label, add=True, device_id=device_id)
+        if open_window:
+            _open_linux_url(webdav_url)
         info = {
             "mounted": True,
             "drive": None,
@@ -648,33 +674,17 @@ def _mount_linux_dav(device_id: str, port: int) -> dict:
         }
         _mounted_drives[device_id] = info
         return info
-        if shutil.which("dolphin"):
-            subprocess.Popen(["dolphin", webdav_url])
-        elif shutil.which("kioclient"):
-            subprocess.Popen(["kioclient", "exec", webdav_url])
-        elif shutil.which("kioclient5"):
-            subprocess.Popen(["kioclient5", "exec", webdav_url])
-        elif shutil.which("xdg-open"):
-            subprocess.Popen(["xdg-open", webdav_url])
-        else:
-            raise HTTPException(
-                status_code=501,
-                detail="No supported KDE file manager (dolphin/kioclient/xdg-open) found.",
-            )
-        info = {"mounted": True, "drive": None, "url": webdav_url, "platform": "linux"}
-        _mounted_drives[device_id] = info
-        return info
 
     dav_url = f"dav://127.0.0.1:{port}/phone/dav/{device_id}/"
     if shutil.which("gio"):
         subprocess.run(
             ["gio", "mount", dav_url], capture_output=True, text=True, timeout=10
         )
-        if shutil.which("xdg-open"):
+        if open_window and shutil.which("xdg-open"):
             subprocess.Popen(["xdg-open", dav_url])
-    elif shutil.which("xdg-open"):
+    elif open_window and shutil.which("xdg-open"):
         subprocess.Popen(["xdg-open", dav_url])
-    else:
+    elif not shutil.which("gio") and not shutil.which("xdg-open"):
         raise HTTPException(
             status_code=501,
             detail="No supported file manager mount tool (gio/xdg-open) found.",
@@ -697,7 +707,7 @@ def _unmount_linux_dav(device_id: str, port: int) -> dict:
         "url"
     ) or f"dav://127.0.0.1:{port}/phone/dav/{device_id}/"
     if url.startswith("webdav://"):
-        _update_kde_places(url, "PCLink Phone", add=False)
+        _update_kde_places(url, "PCLink Phone", add=False, device_id=device_id)
     elif url.startswith("dav://") and shutil.which("gio"):
         subprocess.run(
             ["gio", "mount", "-u", url], capture_output=True, text=True, timeout=10
@@ -705,28 +715,9 @@ def _unmount_linux_dav(device_id: str, port: int) -> dict:
     return {"mounted": False, "drive": None, "platform": "linux"}
 
 
-@router.get("/.mount-status")
-async def get_mount_status(request: Request, device_id: Optional[str] = None):
-    _, resolved_id, _ = get_active_phone_details(device_id)
-    if not resolved_id:
-        return {"mounted": False, "drive": None, "platform": sys.platform}
-
-    entry = _mounted_drives.get(resolved_id)
-    if not entry:
-        return {"mounted": False, "drive": None, "platform": sys.platform}
-
-    if sys.platform == "win32":
-        drive = entry.get("drive", "")
-        url = entry.get("url", "")
-        if not await anyio.to_thread.run_sync(_is_windows_drive_mounted, drive, url):
-            _mounted_drives.pop(resolved_id, None)
-            return {"mounted": False, "drive": None, "platform": "win32"}
-
-    return entry
-
-
-@router.post("/.mount")
-async def mount_phone_storage(request: Request, device_id: Optional[str] = None):
+async def _mount_phone_storage_internal(
+    device_id: Optional[str] = None, open_window: bool = True
+) -> dict:
     phone_ip, resolved_id, api_key = get_active_phone_details(device_id)
     if not phone_ip or not resolved_id:
         raise HTTPException(status_code=404, detail="No active phone connected")
@@ -752,20 +743,106 @@ async def mount_phone_storage(request: Request, device_id: Optional[str] = None)
 
     port = await anyio.to_thread.run_sync(_ensure_loopback_dav_server)
     http_url = f"http://127.0.0.1:{port}/phone/dav/{resolved_id}/"
+    auto_mount = bool(config_manager.get("auto_mount_phone_files", False))
 
     if sys.platform == "win32":
-        return await anyio.to_thread.run_sync(
-            _mount_windows_drive, resolved_id, http_url
+        res = await anyio.to_thread.run_sync(
+            _mount_windows_drive, resolved_id, http_url, open_window
         )
+        return {**res, "auto_mount": auto_mount}
     if sys.platform.startswith("linux"):
-        return await anyio.to_thread.run_sync(_mount_linux_dav, resolved_id, port)
+        res = await anyio.to_thread.run_sync(
+            _mount_linux_dav, resolved_id, port, open_window
+        )
+        return {**res, "auto_mount": auto_mount}
     if sys.platform == "darwin":
-        await anyio.to_thread.run_sync(lambda: subprocess.Popen(["open", http_url]))
+        if open_window:
+            await anyio.to_thread.run_sync(lambda: subprocess.Popen(["open", http_url]))
         info = {"mounted": True, "drive": None, "url": http_url, "platform": "darwin"}
         _mounted_drives[resolved_id] = info
-        return info
+        return {**info, "auto_mount": auto_mount}
 
     raise HTTPException(status_code=501, detail=f"Unsupported OS: {sys.platform}")
+
+
+async def auto_mount_device_if_enabled(device_id: str) -> None:
+    """Silently mount phone storage in the background when a device connects."""
+    try:
+        if not config_manager.get("auto_mount_phone_files", False):
+            return
+        if not config_manager.get("services", {}).get("files_read", True):
+            return
+        if device_id in _mounted_drives:
+            return
+
+        # Allow the phone's WebDAV server to start after SYNC_STATE
+        await asyncio.sleep(1.5)
+        if device_id in _mounted_drives:
+            return
+
+        await _mount_phone_storage_internal(device_id=device_id, open_window=False)
+        log.info(f"Auto-mounted phone storage silently for device {device_id}")
+    except Exception as exc:
+        log.debug(f"Auto-mount skipped for {device_id}: {exc}")
+
+
+@router.get("/.mount-status")
+async def get_mount_status(request: Request, device_id: Optional[str] = None):
+    auto_mount = bool(config_manager.get("auto_mount_phone_files", False))
+    _, resolved_id, _ = get_active_phone_details(device_id)
+    if not resolved_id:
+        return {
+            "mounted": False,
+            "drive": None,
+            "platform": sys.platform,
+            "auto_mount": auto_mount,
+        }
+
+    entry = _mounted_drives.get(resolved_id)
+    if not entry:
+        return {
+            "mounted": False,
+            "drive": None,
+            "platform": sys.platform,
+            "auto_mount": auto_mount,
+        }
+
+    if sys.platform == "win32":
+        drive = entry.get("drive", "")
+        url = entry.get("url", "")
+        if not await anyio.to_thread.run_sync(_is_windows_drive_mounted, drive, url):
+            _mounted_drives.pop(resolved_id, None)
+            return {
+                "mounted": False,
+                "drive": None,
+                "platform": "win32",
+                "auto_mount": auto_mount,
+            }
+
+    return {**entry, "auto_mount": auto_mount}
+
+
+@router.post("/.auto-mount")
+async def set_auto_mount(request: Request, device_id: Optional[str] = None):
+    data = await request.json()
+    enabled = bool(data.get("enabled", False))
+    config_manager.set("auto_mount_phone_files", enabled)
+
+    if enabled:
+        try:
+            return await _mount_phone_storage_internal(
+                device_id=device_id, open_window=False
+            )
+        except Exception:
+            pass
+
+    status = await get_mount_status(request, device_id=device_id)
+    return {**status, "auto_mount": enabled}
+
+
+@router.post("/.mount")
+async def mount_phone_storage(request: Request, device_id: Optional[str] = None):
+    return await _mount_phone_storage_internal(device_id=device_id, open_window=True)
 
 
 @router.post("/.open")

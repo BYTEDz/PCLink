@@ -361,10 +361,15 @@ PCLinkWebUI.prototype.updatePhoneMountUI = function (status) {
     const btn = document.getElementById('phoneMountBtn');
     const label = document.getElementById('phoneMountBtnLabel');
     const openBtn = document.getElementById('phoneOpenMountBtn');
+    const autoMountEl = document.getElementById('phoneAutoMount');
     if (!btn || !label) return;
 
     this.phoneMountStatus = status || { mounted: false };
     const isMounted = !!this.phoneMountStatus.mounted;
+
+    if (autoMountEl && typeof this.phoneMountStatus.auto_mount === 'boolean') {
+        autoMountEl.checked = this.phoneMountStatus.auto_mount;
+    }
 
     btn.classList.toggle('btn-success', isMounted);
     btn.classList.toggle('text-white', isMounted);
@@ -383,6 +388,34 @@ PCLinkWebUI.prototype.updatePhoneMountUI = function (status) {
     } else {
         label.textContent = 'Mount on PC';
         btn.title = 'Show phone storage in PC file browser';
+    }
+};
+
+PCLinkWebUI.prototype.togglePhoneAutoMount = async function (enabled) {
+    try {
+        const deviceParam = this.currentPhoneDeviceId
+            ? `?device_id=${encodeURIComponent(this.currentPhoneDeviceId)}`
+            : '';
+        const res = await fetch(`/phone/files/.auto-mount${deviceParam}`, {
+            method: 'POST',
+            headers: {
+                ...this.getHeaders(),
+                'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ enabled: !!enabled }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+            throw new Error(data.message || data.detail || `HTTP ${res.status}`);
+        }
+        this.updatePhoneMountUI(data);
+        this.showToast(
+            'Auto-mount',
+            enabled ? 'Connected phones will auto-mount silently.' : 'Auto-mount disabled.',
+            'info'
+        );
+    } catch (e) {
+        this.showToast('Auto-mount failed', e.message, 'error');
     }
 };
 
@@ -910,6 +943,7 @@ window.renamePhoneItemByIndex = (index) => {
 window.createPhoneFolder = () => { if (window.pclinkUI) window.pclinkUI.createPhoneFolder(); };
 window.togglePhoneMount = () => { if (window.pclinkUI) window.pclinkUI.togglePhoneMount(); };
 window.openPhoneMount = () => { if (window.pclinkUI) window.pclinkUI.openPhoneMount(); };
+window.handleToggleAutoMount = (enabled) => { if (window.pclinkUI) window.pclinkUI.togglePhoneAutoMount(enabled); };
 window.handlePhoneDeviceChange = (id) => { if (window.pclinkUI) window.pclinkUI.handlePhoneDeviceChange(id); };
 
 window.handlePhoneDragEnter = (e) => {

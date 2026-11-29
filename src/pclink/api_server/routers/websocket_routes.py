@@ -167,6 +167,10 @@ async def mobile_websocket_endpoint(websocket: WebSocket, token: str = Query(Non
         },
     )
 
+    from .phone_files import auto_mount_device_if_enabled
+
+    asyncio.create_task(auto_mount_device_if_enabled(device_id))
+
     if services.get("info", True):
         await mobile_manager.send(
             websocket,

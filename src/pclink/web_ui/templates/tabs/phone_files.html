@@ -55,6 +55,10 @@
           class="label-text text-xs font-bold uppercase opacity-50">Hidden</span><input type="checkbox"
           class="checkbox checkbox-sm checkbox-primary" id="showHiddenFiles"
           onchange="handleToggleHidden(this.checked)"></label>
+      <label class="label cursor-pointer gap-2" title="Automatically mount connected phones silently in PC file browser"><span
+          class="label-text text-xs font-bold uppercase opacity-50">Auto-mount</span><input type="checkbox"
+          class="checkbox checkbox-sm checkbox-primary" id="phoneAutoMount"
+          onchange="handleToggleAutoMount(this.checked)"></label>
     </div>
     <div class="flex-1 flex flex-col overflow-hidden relative" id="phoneFileDropZone"
       ondragover="window.handlePhoneDragOver(event)" ondragenter="window.handlePhoneDragEnter(event)"
