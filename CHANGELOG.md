@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.2.0] - 2026-11-29
+
+### Features
+
+* Update release title format in GitHub Actions workflow for better clarity by @Azhar_Zouhir in d085aed
+* Enhance release process with automated release notes generation from commits by @Azhar_Zouhir in 603169b
+* Optimize file download handling and improve caching in device manager by @Azhar_Zouhir in 6eb117a
+* Add auto_mount_phone_files configuration option for phone file management by @Azhar_Zouhir in c83cf4d
+* Enhance file download handling with range support and improve WebSocket message dispatching by @Azhar_Zouhir in d56a594
+* Implement streaming PUT request handling with bounded memory for phone file transfers by @Azhar_Zouhir in cfbea2e
+* Implement retry logic for file transfer with error handling and progress reporting by @Azhar_Zouhir in b27e2a6
+* Enhance file transfer progress reporting and update system tray notifications by @Azhar_Zouhir in c43d884
+* Add context menu integration for sending files to connected phones by @Azhar_Zouhir in 6f0ba66
+* Improve Windows drive mounting logic and error handling by @Azhar_Zouhir in 5184cb3
+* Implement auto-mount feature for connected phones and update UI accordingly by @Azhar_Zouhir in 4fe4175
+* Implement WebDAV support for phone storage mounting and enhance UI for mount status by @Azhar_Zouhir in b8bf68f
+* Add last stream mode tracking and update engine restart logic by @Azhar_Zouhir in 46b3a68
+* Enhance DiscoveryService with improved beacon payload handling and request response by @Azhar_Zouhir in b7d71f9
+* Refactor release note generation and improve commit categorization by @Azhar_Zouhir in c8ce55e
+
+**Full Changelog**: https://github.com/BYTEDz/PCLink/compare/v5.1.0...v5.2.0
+
 ## [5.1.0] - 2026-10-25
 
 ### Added
