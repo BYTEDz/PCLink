@@ -307,38 +307,57 @@ def send_command(files: Tuple[str, ...], device: Optional[str]) -> None:
             target_rel = f"Download/PCLink/{rel_path.lstrip('/')}"
             target_url = f"{base_url}/{quote(target_rel, safe='/')}"
             file_size = local_path.stat().st_size
+            baseline_bytes = bytes_sent_total
+            max_attempts = 3
 
-            try:
-                if file_size == 0:
-                    resp = requests.put(
-                        target_url,
-                        data=b"",
-                        auth=auth,
-                        headers=headers,
-                        timeout=120,
-                    )
-                else:
-                    with open(local_path, "rb") as f:
+            for attempt in range(1, max_attempts + 1):
+                bytes_sent_total = baseline_bytes
+                try:
+                    if file_size == 0:
                         resp = requests.put(
                             target_url,
-                            data=_ProgressFile(f, file_size, rel_path),
+                            data=b"",
                             auth=auth,
                             headers=headers,
                             timeout=120,
                         )
-                if 200 <= resp.status_code < 300:
-                    sent_count += 1
-                elif resp.status_code == 403:
-                    errors.append(
-                        f"{rel_path}: {_('Phone storage is in Read-Only mode')}"
-                    )
-                else:
-                    errors.append(f"{rel_path}: HTTP {resp.status_code}")
-            except requests.RequestException as e:
-                errors.append(f"{rel_path}: {e}")
+                    else:
+                        with open(local_path, "rb") as f:
+                            resp = requests.put(
+                                target_url,
+                                data=_ProgressFile(f, file_size, rel_path),
+                                auth=auth,
+                                headers=headers,
+                                timeout=120,
+                            )
+                    if 200 <= resp.status_code < 300:
+                        sent_count += 1
+                        break
+                    elif resp.status_code == 403:
+                        errors.append(
+                            f"{rel_path}: {_('Phone storage is in Read-Only mode')}"
+                        )
+                        break
+                    elif resp.status_code >= 500 and attempt < max_attempts:
+                        time.sleep(2)
+                        continue
+                    else:
+                        errors.append(f"{rel_path}: HTTP {resp.status_code}")
+                        break
+                except requests.RequestException as e:
+                    if attempt < max_attempts:
+                        _report_tray_progress(
+                            True,
+                            f"Retrying {rel_path} ({attempt}/{max_attempts - 1})...",
+                            min(99, int((baseline_bytes * 100) / total_bytes))
+                            if total_bytes > 0
+                            else 0,
+                        )
+                        time.sleep(2)
+                        continue
+                    errors.append(f"{rel_path}: {e}")
     finally:
         _report_tray_progress(False)
-
     if not errors and not missing:
         if total == 1:
             fname = transfer_items[0][1]
