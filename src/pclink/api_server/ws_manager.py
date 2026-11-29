@@ -131,6 +131,29 @@ class ConnectionManager:
             queued += 1
         return queued
 
+    def send_to_device_threadsafe(self, device_id: str, message: Dict[str, Any]) -> int:
+        """Dispatches a message to all sockets of a device from another thread."""
+        loop = self._loop
+        sockets = list(self.device_connections.get(device_id, []))
+        if loop is None or loop.is_closed() or not sockets:
+            return 0
+
+        entries = [self._connections.get(id(s)) for s in sockets]
+        active_entries = [e for e in entries if e is not None and not e.closed]
+        if not active_entries:
+            return 0
+
+        def _dispatch():
+            for entry in active_entries:
+                self._enqueue(entry, message)
+
+        try:
+            loop.call_soon_threadsafe(_dispatch)
+            return len(active_entries)
+        except RuntimeError:
+            log.debug("Dropping device WebSocket message: event loop is closed")
+            return 0
+
     async def broadcast(self, message: Dict[str, Any]) -> None:
         """Queue a message for every connected socket. Never blocks on I/O."""
         self._broadcast_nowait(message)

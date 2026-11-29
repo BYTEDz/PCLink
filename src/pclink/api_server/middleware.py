@@ -142,10 +142,20 @@ async def e2ee_payload_middleware(request: Request, call_next):
     # 2. Enforce Zero-Trust: All WAN requests (mutations and confidential GET queries) must be E2EE
     if is_wan_relay and not has_e2ee:
         if not _is_wan_plaintext_allowed(request.method, path):
-            log.warning(
-                f"BLOCKED: Plaintext request received over WAN tunnel without E2EE: {request.method} {path}"
+            req_path = request.query_params.get("path")
+            req_token = request.query_params.get("token")
+            is_valid_share_download = (
+                request.method == "GET"
+                and path == "/files/download"
+                and bool(req_path)
+                and bool(req_token)
+                and share_manager.validate_share_token(req_token, req_path)
             )
-            return error_response(403, "E2EE_REQUIRED_OVER_WAN")
+            if not is_valid_share_download:
+                log.warning(
+                    f"BLOCKED: Plaintext request received over WAN tunnel without E2EE: {request.method} {path}"
+                )
+                return error_response(403, "E2EE_REQUIRED_OVER_WAN")
 
     if not has_e2ee:
         return await call_next(request)

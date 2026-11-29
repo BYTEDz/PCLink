@@ -5,16 +5,19 @@ import asyncio
 import gettext
 import json
 import logging
+import os
 import socket
 import sys
 import threading
 import time
 import traceback
 import webbrowser
+from pathlib import Path
 from typing import Optional
+from urllib.parse import quote
 
 import uvicorn
-from fastapi import APIRouter, FastAPI
+from fastapi import APIRouter, FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
 
 from ..api_server.api import create_api_app
@@ -73,16 +76,6 @@ def create_control_api(controller, shutdown_callback):
 
         return tunnel_service.get_status()
 
-    @router.post("/send-progress")
-    def update_send_progress(payload: dict):
-        if controller.tray_manager:
-            controller.tray_manager.update_transfer_progress(
-                active=bool(payload.get("active", False)),
-                text=str(payload.get("text", "")),
-                percent=int(payload.get("percent", 0)),
-            )
-        return {"ok": True}
-
     @router.get("/active-phone")
     def get_active_phone(device_id: Optional[str] = None):
         from ..api_server.ws_manager import mobile_manager
@@ -92,9 +85,7 @@ def create_control_api(controller, shutdown_callback):
         online_devices = [
             d
             for d in devices
-            if d.is_approved
-            and d.current_ip
-            and d.device_id in mobile_manager.device_connections
+            if d.is_approved and d.device_id in mobile_manager.device_connections
         ]
 
         target = None
@@ -112,8 +103,7 @@ def create_control_api(controller, shutdown_callback):
             {
                 "device_id": d.device_id,
                 "device_name": d.device_name or d.device_id,
-                "ip": d.current_ip,
-                "api_key": d.api_key,
+                "ip": d.current_ip or "",
             }
             for d in online_devices
         ]
@@ -125,9 +115,142 @@ def create_control_api(controller, shutdown_callback):
             "connected": True,
             "device_id": target.device_id,
             "device_name": target.device_name or target.device_id,
-            "ip": target.current_ip,
-            "api_key": target.api_key,
+            "ip": target.current_ip or "",
             "devices": online_list,
+        }
+
+    @router.post("/push-to-phone")
+    def push_to_phone(payload: dict):
+        from ..api_server.ws_manager import mobile_manager
+        from ..core.device_manager import device_manager
+        from ..core.share_manager import share_manager
+        from ..services.file_service import file_service
+
+        target_device_id = payload.get("device_id")
+        raw_files = payload.get("files") or payload.get("paths") or []
+        if not raw_files:
+            raise HTTPException(status_code=400, detail=_("No files specified"))
+
+        devices = device_manager.get_all_devices()
+        online_devices = [
+            d
+            for d in devices
+            if d.is_approved and d.device_id in mobile_manager.device_connections
+        ]
+
+        target = None
+        if target_device_id:
+            for d in online_devices:
+                if d.device_id == target_device_id or (
+                    d.device_name and d.device_name.lower() == target_device_id.lower()
+                ):
+                    target = d
+                    break
+        elif online_devices:
+            target = online_devices[0]
+
+        if not target:
+            raise HTTPException(status_code=404, detail=_("No active phone connected"))
+
+        def _sanitize_rel_name(raw_name: str, fallback: str) -> str:
+            parts = [
+                part
+                for part in str(raw_name).replace("\\", "/").split("/")
+                if part not in ("", ".", "..")
+            ]
+            return "/".join(parts) if parts else fallback
+
+        prepared_files = []
+        file_errors = []
+        total_bytes = 0
+
+        for entry in raw_files:
+            if isinstance(entry, str):
+                raw_path = entry
+                custom_name = None
+            elif isinstance(entry, dict):
+                raw_path = entry.get("path") or ""
+                custom_name = entry.get("name")
+            else:
+                continue
+
+            if not raw_path:
+                continue
+
+            try:
+                resolved = file_service.validate_path(str(raw_path))
+                if resolved.is_file():
+                    candidates = [
+                        (
+                            resolved,
+                            _sanitize_rel_name(
+                                custom_name or resolved.name, resolved.name
+                            ),
+                        )
+                    ]
+                elif resolved.is_dir():
+                    candidates = []
+                    for root, _dirs, filenames in os.walk(resolved):
+                        root_path = Path(root)
+                        for fname in filenames:
+                            full_path = root_path / fname
+                            rel = str(full_path.relative_to(resolved.parent)).replace(
+                                "\\", "/"
+                            )
+                            candidates.append(
+                                (full_path, _sanitize_rel_name(rel, fname))
+                            )
+                else:
+                    file_errors.append(f"{raw_path}: {_('Not a valid file')}")
+                    continue
+
+                for file_path, rel_name in candidates:
+                    size = file_path.stat().st_size
+                    token = share_manager.create_share_link(
+                        path=str(file_path),
+                        device_id=target.device_id,
+                        expires_in=86400,
+                    )
+                    encoded_path = quote(str(file_path), safe="")
+                    download_url = f"/files/download?path={encoded_path}&token={token}"
+                    prepared_files.append(
+                        {
+                            "name": rel_name,
+                            "url": download_url,
+                            "size": size,
+                        }
+                    )
+                    total_bytes += size
+            except Exception as exc:
+                file_errors.append(f"{raw_path}: {exc}")
+
+        if not prepared_files:
+            detail = file_errors[0] if file_errors else _("No valid files found")
+            raise HTTPException(status_code=400, detail=detail)
+
+        batch_size = 100
+        sent_sockets = 0
+        for i in range(0, len(prepared_files), batch_size):
+            chunk = prepared_files[i : i + batch_size]
+            sent = mobile_manager.send_to_device_threadsafe(
+                target.device_id,
+                {"type": "RECEIVE_FILES", "files": chunk},
+            )
+            sent_sockets = max(sent_sockets, sent)
+
+        if sent_sockets == 0:
+            raise HTTPException(
+                status_code=503,
+                detail=_("Target phone is not connected via WebSocket"),
+            )
+
+        return {
+            "ok": True,
+            "device_id": target.device_id,
+            "device_name": target.device_name or target.device_id,
+            "count": len(prepared_files),
+            "total_bytes": total_bytes,
+            "errors": file_errors,
         }
 
     control_app.include_router(router)

@@ -453,11 +453,52 @@ async def share_file(payload: SharePayload, request: Request):
 
 
 @router.get("/download", dependencies=[Depends(verify_download_access)])
-async def download(path: str = Query(...)):
+async def download(request: Request, path: str = Query(...)):
     p = file_service.validate_path(path)
     if not p.is_file():
         raise ValueError(_("Requested path is not a file"))
 
+    range_header = request.headers.get("Range")
+    if range_header and range_header.startswith("bytes="):
+        file_size = p.stat().st_size
+        if file_size == 0:
+            return FileResponse(
+                path=str(p),
+                filename=p.name,
+                content_disposition_type="attachment",
+                headers={"Accept-Ranges": "bytes"},
+            )
+        try:
+            range_bytes = range_header.replace("bytes=", "").split("-")
+            start = int(range_bytes[0]) if range_bytes[0] else 0
+            end = (
+                int(range_bytes[1])
+                if len(range_bytes) > 1 and range_bytes[1]
+                else file_size - 1
+            )
+            if start >= file_size or end < start:
+                raise HTTPException(416, _("Range Not Satisfiable"))
+            start = max(0, min(start, file_size - 1))
+            end = max(start, min(end, file_size - 1))
+        except (ValueError, IndexError):
+            raise HTTPException(416, _("Range Not Satisfiable"))
+
+        chunk_len = (end - start) + 1
+        quoted = urllib.parse.quote(p.name)
+        return StreamingResponse(
+            file_service.get_file_iterator(p, start, end),
+            status_code=206,
+            headers={
+                "Accept-Ranges": "bytes",
+                "Content-Range": f"bytes {start}-{end}/{file_size}",
+                "Content-Length": str(chunk_len),
+                "Content-Disposition": f"attachment; filename*=UTF-8''{quoted}",
+            },
+        )
+
     return FileResponse(
-        path=str(p), filename=p.name, content_disposition_type="attachment"
+        path=str(p),
+        filename=p.name,
+        content_disposition_type="attachment",
+        headers={"Accept-Ranges": "bytes"},
     )
