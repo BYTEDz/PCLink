@@ -936,6 +936,84 @@ async def unmount_phone_storage(request: Request, device_id: Optional[str] = Non
         "UNLOCK",
     ],
 )
+async def _forward_streaming_put(
+    request: Request,
+    url: str,
+    headers: dict,
+    auth: Tuple[str, str],
+    timeout: float,
+    params: Optional[dict] = None,
+    stream: bool = False,
+):
+    """Stream an incoming PUT request body to the phone using bounded memory."""
+    content_length = request.headers.get("content-length")
+    if content_length:
+        headers["Content-Length"] = content_length
+
+    _EOF = object()
+    chunk_queue: asyncio.Queue = asyncio.Queue(maxsize=16)
+    loop = asyncio.get_running_loop()
+    abort_event = threading.Event()
+
+    async def _feed_stream():
+        try:
+            async for chunk in request.stream():
+                if abort_event.is_set():
+                    break
+                if chunk:
+                    while not abort_event.is_set():
+                        try:
+                            await asyncio.wait_for(chunk_queue.put(chunk), timeout=0.5)
+                            break
+                        except asyncio.TimeoutError:
+                            continue
+        except Exception as exc:
+            if not abort_event.is_set():
+                await chunk_queue.put(exc)
+        finally:
+            if not abort_event.is_set():
+                try:
+                    await asyncio.wait_for(chunk_queue.put(_EOF), timeout=1.0)
+                except Exception:
+                    pass
+
+    def _body_iter():
+        try:
+            while True:
+                item = asyncio.run_coroutine_threadsafe(
+                    chunk_queue.get(), loop
+                ).result()
+                if item is _EOF:
+                    break
+                if isinstance(item, Exception):
+                    raise item
+                yield item
+        finally:
+            abort_event.set()
+
+    feeder_task = asyncio.create_task(_feed_stream())
+    try:
+        return await anyio.to_thread.run_sync(
+            lambda: requests.request(
+                method="PUT",
+                url=url,
+                headers=headers,
+                data=_body_iter(),
+                params=params,
+                auth=auth,
+                stream=stream,
+                timeout=timeout,
+            )
+        )
+    except requests.RequestException:
+        abort_event.set()
+        raise
+    finally:
+        abort_event.set()
+        if not feeder_task.done():
+            feeder_task.cancel()
+
+
 async def native_webdav_mount(request: Request, device_id: str, path: str = ""):
     """Loopback-only WebDAV endpoint for native OS file managers (Explorer, gio, Dolphin)."""
     _ensure_loopback(request)
@@ -991,71 +1069,16 @@ async def native_webdav_mount(request: Request, device_id: str, path: str = ""):
     content_length = request.headers.get("content-length")
 
     if method == "PUT" and content_length != "0":
-        if content_length:
-            headers["Content-Length"] = content_length
-
-        _EOF = object()
-        chunk_queue: asyncio.Queue = asyncio.Queue(maxsize=16)
-        loop = asyncio.get_running_loop()
-        abort_event = threading.Event()
-
-        async def _feed_stream():
-            try:
-                async for chunk in request.stream():
-                    if abort_event.is_set():
-                        break
-                    if chunk:
-                        while not abort_event.is_set():
-                            try:
-                                await asyncio.wait_for(
-                                    chunk_queue.put(chunk), timeout=0.5
-                                )
-                                break
-                            except asyncio.TimeoutError:
-                                continue
-            except Exception as exc:
-                if not abort_event.is_set():
-                    await chunk_queue.put(exc)
-            finally:
-                if not abort_event.is_set():
-                    try:
-                        await asyncio.wait_for(chunk_queue.put(_EOF), timeout=1.0)
-                    except Exception:
-                        pass
-
-        def _body_iter():
-            try:
-                while True:
-                    item = asyncio.run_coroutine_threadsafe(
-                        chunk_queue.get(), loop
-                    ).result()
-                    if item is _EOF:
-                        break
-                    if isinstance(item, Exception):
-                        raise item
-                    yield item
-            finally:
-                abort_event.set()
-
-        feeder_task = asyncio.create_task(_feed_stream())
         try:
-            resp = await anyio.to_thread.run_sync(
-                lambda: requests.request(
-                    method=method,
-                    url=url,
-                    headers=headers,
-                    data=_body_iter(),
-                    auth=_webdav_auth(resolved_id),
-                    timeout=timeout,
-                )
+            resp = await _forward_streaming_put(
+                request=request,
+                url=url,
+                headers=headers,
+                auth=_webdav_auth(resolved_id),
+                timeout=timeout,
             )
         except requests.RequestException as exc:
-            abort_event.set()
             raise HTTPException(status_code=502, detail=f"Phone unreachable: {exc}")
-        finally:
-            abort_event.set()
-            if not feeder_task.done():
-                feeder_task.cancel()
     else:
         body = b"" if content_length == "0" else await request.body()
         try:
@@ -1254,37 +1277,50 @@ async def proxy_webdav(request: Request, path: str):
             headers["Destination"] = f"http://{phone_ip}:38081{destination}"
         headers["Overwrite"] = headers.pop("overwrite", "F")
 
-    body = await request.body()
-
     try:
-        max_retries = 3
         current_timeout = 60.0 if method == "PUT" else 20.0
+        forwarded_params = {
+            k: v for k, v in request.query_params.items() if k != "device_id"
+        }
+        content_length = request.headers.get("content-length")
 
-        def make_request():
-            return requests.request(
-                method=method,
+        if method == "PUT" and content_length != "0":
+            resp = await _forward_streaming_put(
+                request=request,
                 url=url,
                 headers=headers,
-                data=body,
-                params={
-                    k: v for k, v in request.query_params.items() if k != "device_id"
-                },
                 auth=auth,
-                stream=True,
                 timeout=current_timeout,
+                params=forwarded_params,
+                stream=True,
             )
+        else:
+            body = b"" if content_length == "0" else await request.body()
+            max_retries = 3
 
-        resp = None
-        for attempt in range(max_retries):
-            try:
-                resp = await anyio.to_thread.run_sync(make_request)
-                break
-            except (requests.ConnectionError, requests.Timeout) as e:
-                log.warning(f"WebDAV proxy attempt {attempt + 1} failed ({e})")
-                if attempt < max_retries - 1:
-                    await asyncio.sleep(1.0)
-                    continue
-                raise
+            def make_request():
+                return requests.request(
+                    method=method,
+                    url=url,
+                    headers=headers,
+                    data=body,
+                    params=forwarded_params,
+                    auth=auth,
+                    stream=True,
+                    timeout=current_timeout,
+                )
+
+            resp = None
+            for attempt in range(max_retries):
+                try:
+                    resp = await anyio.to_thread.run_sync(make_request)
+                    break
+                except (requests.ConnectionError, requests.Timeout) as e:
+                    log.warning(f"WebDAV proxy attempt {attempt + 1} failed ({e})")
+                    if attempt < max_retries - 1:
+                        await asyncio.sleep(1.0)
+                        continue
+                    raise
 
         if resp is None:
             raise HTTPException(
