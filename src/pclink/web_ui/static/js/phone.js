@@ -88,6 +88,7 @@ PCLinkWebUI.prototype.handlePhoneDeviceChange = async function (deviceId) {
     }
 
     await this.loadPhoneFiles('/');
+    this.refreshPhoneMountStatus();
 };
 
 PCLinkWebUI.prototype.renderPhoneConnectPrompt = function () {
@@ -156,6 +157,8 @@ PCLinkWebUI.prototype.loadPhoneFiles = async function (path) {
 
     const requestToken = (this.phoneLoadToken || 0) + 1;
     this.phoneLoadToken = requestToken;
+
+    this.refreshPhoneMountStatus();
 
     try {
         const url = `/phone/files/.browse${this.encodePhonePath(cleanPath)}${this.currentPhoneDeviceId ? `?device_id=${encodeURIComponent(this.currentPhoneDeviceId)}` : ''}`;
@@ -352,6 +355,111 @@ PCLinkWebUI.prototype.updatePhoneUIPermissions = function () {
     document.querySelectorAll('.phone-write-action').forEach(el => {
         el.classList.toggle('hidden', !!this.phoneIsReadOnly);
     });
+};
+
+PCLinkWebUI.prototype.updatePhoneMountUI = function (status) {
+    const btn = document.getElementById('phoneMountBtn');
+    const label = document.getElementById('phoneMountBtnLabel');
+    const openBtn = document.getElementById('phoneOpenMountBtn');
+    if (!btn || !label) return;
+
+    this.phoneMountStatus = status || { mounted: false };
+    const isMounted = !!this.phoneMountStatus.mounted;
+
+    btn.classList.toggle('btn-success', isMounted);
+    btn.classList.toggle('text-white', isMounted);
+    btn.classList.toggle('btn-ghost', !isMounted);
+
+    if (openBtn) {
+        openBtn.classList.toggle('hidden', !isMounted);
+    }
+
+    if (isMounted) {
+        const drive = this.phoneMountStatus.drive;
+        label.textContent = drive ? `Mounted (${drive})` : 'Mounted';
+        btn.title = drive
+            ? `Mounted at ${drive} — Click to unmount`
+            : 'Mounted in file browser — Click to unmount';
+    } else {
+        label.textContent = 'Mount on PC';
+        btn.title = 'Show phone storage in PC file browser';
+    }
+};
+
+PCLinkWebUI.prototype.openPhoneMount = async function () {
+    if (!this.currentPhoneDeviceId) {
+        this.showToast('No device selected', 'Select an online phone first.', 'error');
+        return;
+    }
+    const openBtn = document.getElementById('phoneOpenMountBtn');
+    if (openBtn) openBtn.disabled = true;
+    try {
+        const res = await fetch(
+            `/phone/files/.open?device_id=${encodeURIComponent(this.currentPhoneDeviceId)}`,
+            { method: 'POST', headers: this.getHeaders() }
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+            throw new Error(data.message || data.detail || `HTTP ${res.status}`);
+        }
+        this.updatePhoneMountUI(data);
+    } catch (e) {
+        this.showToast('Open failed', e.message, 'error');
+    } finally {
+        if (openBtn) openBtn.disabled = false;
+    }
+};
+
+PCLinkWebUI.prototype.refreshPhoneMountStatus = async function () {
+    const btn = document.getElementById('phoneMountBtn');
+    if (!btn) return;
+    if (!this.currentPhoneDeviceId) {
+        this.updatePhoneMountUI({ mounted: false });
+        return;
+    }
+    try {
+        const res = await fetch(
+            `/phone/files/.mount-status?device_id=${encodeURIComponent(this.currentPhoneDeviceId)}`,
+            { headers: this.getHeaders() }
+        );
+        if (res.ok) {
+            this.updatePhoneMountUI(await res.json());
+        }
+    } catch (e) { /* ignore status poll failures */ }
+};
+
+PCLinkWebUI.prototype.togglePhoneMount = async function () {
+    if (!this.currentPhoneDeviceId) {
+        this.showToast('No device selected', 'Select an online phone first.', 'error');
+        return;
+    }
+
+    const btn = document.getElementById('phoneMountBtn');
+    const isMounted = !!this.phoneMountStatus?.mounted;
+    const endpoint = isMounted ? '/phone/files/.unmount' : '/phone/files/.mount';
+
+    if (btn) btn.disabled = true;
+    try {
+        const res = await fetch(
+            `${endpoint}?device_id=${encodeURIComponent(this.currentPhoneDeviceId)}`,
+            { method: 'POST', headers: this.getHeaders() }
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+            throw new Error(data.message || data.detail || `HTTP ${res.status}`);
+        }
+        this.updatePhoneMountUI(data);
+        if (isMounted) {
+            this.showToast('Unmounted', 'Phone storage disconnected from PC.', 'info');
+        } else {
+            const where = data.drive ? `as drive ${data.drive}` : 'in your file browser';
+            this.showToast('Mounted on PC', `Phone storage opened ${where}.`, 'success');
+        }
+    } catch (e) {
+        this.showToast('Mount failed', e.message, 'error');
+    } finally {
+        if (btn) btn.disabled = false;
+    }
 };
 
 PCLinkWebUI.prototype.uploadFile = async function (file) {
@@ -800,6 +908,8 @@ window.renamePhoneItemByIndex = (index) => {
     if (item) window.pclinkUI.renamePhoneItem(item.path, item.name, item.isDir);
 };
 window.createPhoneFolder = () => { if (window.pclinkUI) window.pclinkUI.createPhoneFolder(); };
+window.togglePhoneMount = () => { if (window.pclinkUI) window.pclinkUI.togglePhoneMount(); };
+window.openPhoneMount = () => { if (window.pclinkUI) window.pclinkUI.openPhoneMount(); };
 window.handlePhoneDeviceChange = (id) => { if (window.pclinkUI) window.pclinkUI.handlePhoneDeviceChange(id); };
 
 window.handlePhoneDragEnter = (e) => {

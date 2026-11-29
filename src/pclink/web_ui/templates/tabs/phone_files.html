@@ -21,6 +21,18 @@
           <button class="btn btn-xs join-item" onclick="refreshPhoneFiles()" title="Refresh"><i data-feather="refresh-cw"
               class="w-3"></i></button>
         </div>
+        <div class="join">
+          <button class="btn btn-xs join-item btn-ghost border-base-300 font-bold gap-1" id="phoneMountBtn"
+            onclick="togglePhoneMount()" title="Show phone storage in PC file browser">
+            <i data-feather="hard-drive" class="w-3"></i>
+            <span id="phoneMountBtnLabel">Mount on PC</span>
+          </button>
+          <button class="btn btn-xs join-item btn-ghost border-base-300 font-bold gap-1 hidden" id="phoneOpenMountBtn"
+            onclick="openPhoneMount()" title="Open mounted phone storage in PC file browser">
+            <i data-feather="external-link" class="w-3"></i>
+            <span>Open</span>
+          </button>
+        </div>
         <button class="btn btn-xs btn-ghost border-base-300 font-bold phone-write-action" id="phoneNewFolderBtn"
           onclick="createPhoneFolder()" title="New folder"><i data-feather="folder-plus" class="w-3"></i></button>
         <button class="btn btn-xs btn-primary text-white font-bold" id="phoneUploadBtn" onclick="triggerUpload()"><i

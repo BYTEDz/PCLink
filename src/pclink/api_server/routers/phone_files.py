@@ -7,22 +7,36 @@ import logging
 import os
 import posixpath
 import re
+import shutil
+import socket
+import subprocess
+import sys
 import tempfile
+import threading
+import time
+import uuid
 import xml.etree.ElementTree as ET
 import zipfile
-from typing import List, Optional, Tuple
-from urllib.parse import quote, unquote
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import quote, unquote, urlparse
 
 import anyio
 import requests
-from fastapi import APIRouter, HTTPException, Request, Response
+import uvicorn
+from fastapi import APIRouter, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
+from ...core.config import config_manager
 from ...core.device_manager import device_manager
 
 log = logging.getLogger(__name__)
 router = APIRouter()
+dav_router = APIRouter()
+
+_mounted_drives: Dict[str, dict] = {}
+_dav_loopback_lock = threading.Lock()
+_dav_loopback_port: Optional[int] = None
 
 _MAX_ZIP_ENTRIES = 5000
 _MAX_ZIP_SOURCES = 500
@@ -290,6 +304,677 @@ def _remove_file(path: str) -> None:
         os.unlink(path)
     except OSError:
         pass
+
+
+def _ensure_loopback(request: Request) -> None:
+    client_host = request.client.host if request.client else None
+    if (
+        client_host not in ("127.0.0.1", "::1", "localhost")
+        or "cf-ray" in request.headers
+        or "cf-connecting-ip" in request.headers
+    ):
+        raise HTTPException(status_code=403, detail="Loopback access only")
+
+
+def _get_exact_phone_details(
+    device_id: str,
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    devices = device_manager.get_all_devices()
+    for d in devices:
+        dev_id = getattr(d, "device_id", None) or getattr(d, "id", None)
+        if dev_id == device_id and d.is_approved and d.current_ip:
+            return d.current_ip, dev_id, getattr(d, "api_key", None)
+    return None, None, None
+
+
+def _rewrite_propfind_xml(xml_bytes: bytes, mount_prefix: str) -> bytes:
+    """Prefix every <D:href> in a PROPFIND response with the mount path."""
+    ET.register_namespace("D", "DAV:")
+    root = ET.fromstring(xml_bytes)
+    ns = {"D": "DAV:"}
+    prefix = mount_prefix.rstrip("/")
+    for href_el in root.findall(".//D:href", ns):
+        raw = (href_el.text or "/").strip()
+        if not raw.startswith("/"):
+            raw = "/" + raw
+        href_el.text = f"{prefix}{raw}" if raw != "/" else f"{prefix}/"
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+
+def _rewrite_destination_header(dest: str, phone_ip: str, mount_prefix: str) -> str:
+    parsed = urlparse(dest)
+    path = parsed.path if parsed.scheme else dest
+    prefix = mount_prefix.rstrip("/")
+    if path.startswith(prefix):
+        path = path[len(prefix) :] or "/"
+    if not path.startswith("/"):
+        path = "/" + path
+    return f"http://{phone_ip}:38081{path}"
+
+
+def _build_lock_xml(token: str, path: str) -> bytes:
+    return (
+        '<?xml version="1.0" encoding="utf-8" ?>\n'
+        '<D:prop xmlns:D="DAV:">\n'
+        "  <D:lockdiscovery>\n"
+        "    <D:activelock>\n"
+        "      <D:locktype><D:write/></D:locktype>\n"
+        "      <D:lockscope><D:exclusive/></D:lockscope>\n"
+        "      <D:depth>0</D:depth>\n"
+        "      <D:timeout>Second-3600</D:timeout>\n"
+        f"      <D:locktoken><D:href>{token}</D:href></D:locktoken>\n"
+        f"      <D:lockroot><D:href>{path}</D:href></D:lockroot>\n"
+        "    </D:activelock>\n"
+        "  </D:lockdiscovery>\n"
+        "</D:prop>"
+    ).encode("utf-8")
+
+
+def _build_proppatch_xml(href: str) -> bytes:
+    return (
+        '<?xml version="1.0" encoding="utf-8" ?>\n'
+        '<D:multistatus xmlns:D="DAV:">\n'
+        "  <D:response>\n"
+        f"    <D:href>{href}</D:href>\n"
+        "    <D:propstat>\n"
+        "      <D:prop/>\n"
+        "      <D:status>HTTP/1.1 200 OK</D:status>\n"
+        "    </D:propstat>\n"
+        "  </D:response>\n"
+        "</D:multistatus>"
+    ).encode("utf-8")
+
+
+def _pick_loopback_port(preferred: int = 38082) -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind(("127.0.0.1", preferred))
+            return preferred
+        except OSError:
+            s.bind(("127.0.0.1", 0))
+            return s.getsockname()[1]
+
+
+def _ensure_loopback_dav_server() -> int:
+    """Start a plain-HTTP loopback-only uvicorn server for OS WebDAV clients."""
+    global _dav_loopback_port
+    with _dav_loopback_lock:
+        if _dav_loopback_port is not None:
+            try:
+                with socket.create_connection(
+                    ("127.0.0.1", _dav_loopback_port), timeout=0.5
+                ):
+                    return _dav_loopback_port
+            except OSError:
+                _dav_loopback_port = None
+
+        port = _pick_loopback_port(38082)
+        dav_app = FastAPI(title="PCLink Loopback WebDAV", docs_url=None, redoc_url=None)
+        dav_app.include_router(dav_router, prefix="/phone/dav")
+
+        config = uvicorn.Config(
+            app=dav_app,
+            host="127.0.0.1",
+            port=port,
+            log_level="warning",
+            loop="asyncio",
+        )
+        server = uvicorn.Server(config)
+        thread = threading.Thread(
+            target=server.run, daemon=True, name="pclink-loopback-dav"
+        )
+        thread.start()
+
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    _dav_loopback_port = port
+                    log.info(
+                        f"Started loopback WebDAV server on http://127.0.0.1:{port}"
+                    )
+                    return port
+            except OSError:
+                time.sleep(0.05)
+
+        raise HTTPException(
+            status_code=500, detail="Timed out starting loopback WebDAV server"
+        )
+
+
+def _is_windows_drive_mounted(drive: str, expected_url: str) -> bool:
+    if not drive:
+        return False
+    try:
+        res = subprocess.run(
+            ["net", "use", drive],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return res.returncode == 0 and expected_url.rstrip("/") in res.stdout
+    except Exception:
+        return os.path.exists(f"{drive}\\")
+
+
+def _ensure_windows_webclient() -> Optional[str]:
+    """Ensure the Windows WebClient service is running. Returns an error string or None."""
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        q = subprocess.run(
+            ["sc", "query", "WebClient"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            creationflags=flags,
+        )
+        if "RUNNING" in q.stdout:
+            return None
+        start = subprocess.run(
+            ["net", "start", "WebClient"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            creationflags=flags,
+        )
+        if (
+            start.returncode == 0
+            or "already been started" in (start.stdout + start.stderr).lower()
+        ):
+            return None
+        return (
+            "Windows 'WebClient' service is stopped and could not be started "
+            "automatically. Start it from Services (services.msc) or run PCLink as Administrator."
+        )
+    except Exception as exc:
+        return f"Could not check Windows WebClient service: {exc}"
+
+
+def _mount_windows_drive(device_id: str, url: str) -> dict:
+    existing = _mounted_drives.get(device_id)
+    if existing and existing.get("platform") == "win32":
+        drive = existing.get("drive", "")
+        if _is_windows_drive_mounted(drive, url):
+            subprocess.Popen(["explorer.exe", f"{drive}\\"])
+            return {"mounted": True, "drive": drive, "url": url, "platform": "win32"}
+
+    err = _ensure_windows_webclient()
+    if err:
+        raise HTTPException(status_code=503, detail=err)
+
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    res = subprocess.run(
+        ["net", "use", "*", url.rstrip("/"), "/persistent:no"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        creationflags=flags,
+    )
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or "net use failed").strip()
+        raise HTTPException(status_code=502, detail=f"Failed to mount drive: {detail}")
+
+    match = re.search(r"\b([A-Z]:)\b", res.stdout)
+    drive = match.group(1) if match else ""
+    info = {"mounted": True, "drive": drive, "url": url, "platform": "win32"}
+    _mounted_drives[device_id] = info
+    if drive:
+        subprocess.Popen(["explorer.exe", f"{drive}\\"])
+    return info
+
+
+def _unmount_windows_drive(device_id: str) -> dict:
+    existing = _mounted_drives.pop(device_id, None)
+    drive = existing.get("drive") if existing else None
+    if drive:
+        subprocess.run(
+            ["net", "use", drive, "/delete", "/y"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    return {"mounted": False, "drive": None, "platform": "win32"}
+
+
+def _is_kde_desktop() -> bool:
+    desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").upper()
+    session = os.environ.get("DESKTOP_SESSION", "").upper()
+    return (
+        "KDE" in desktop
+        or "PLASMA" in desktop
+        or "KDE" in session
+        or "PLASMA" in session
+        or bool(os.environ.get("KDE_FULL_SESSION"))
+    )
+
+
+def _update_kde_places(url: str, label: str, add: bool) -> None:
+    """Add or remove a WebDAV bookmark in KDE Dolphin's Places sidebar."""
+    places_file = os.path.expanduser("~/.local/share/user-places.xbel")
+    if not os.path.exists(places_file):
+        return
+    try:
+        ET.register_namespace(
+            "bookmark", "http://www.freedesktop.org/standards/desktop-bookmarks"
+        )
+        ET.register_namespace(
+            "mime", "http://www.freedesktop.org/standards/shared-mime-info"
+        )
+        ET.register_namespace("kdepriv", "http://www.kde.org/kdepriv")
+        tree = ET.parse(places_file)
+        root = tree.getroot()
+
+        existing = [b for b in root.findall("bookmark") if b.get("href") == url]
+        if add:
+            if existing:
+                return
+            bm = ET.SubElement(root, "bookmark", {"href": url})
+            title = ET.SubElement(bm, "title")
+            title.text = label
+            info = ET.SubElement(bm, "info")
+            meta_fd = ET.SubElement(
+                info, "metadata", {"owner": "http://freedesktop.org"}
+            )
+            ET.SubElement(
+                meta_fd,
+                "{http://www.freedesktop.org/standards/desktop-bookmarks}icon",
+                {"name": "smartphone"},
+            )
+            meta_kde = ET.SubElement(info, "metadata", {"owner": "http://www.kde.org"})
+            sys_item = ET.SubElement(meta_kde, "isSystemItem")
+            sys_item.text = "false"
+        else:
+            if not existing:
+                return
+            for b in existing:
+                root.remove(b)
+
+        tree.write(places_file, encoding="utf-8", xml_declaration=True)
+    except Exception as exc:
+        log.debug(f"Could not update KDE Places: {exc}")
+
+
+def _get_device_label(device_id: str) -> str:
+    try:
+        for d in device_manager.get_all_devices():
+            dev_id = getattr(d, "device_id", None) or getattr(d, "id", None)
+            if dev_id == device_id:
+                name = getattr(d, "device_name", None) or getattr(d, "name", None)
+                if name:
+                    return f"{name} (PCLink)"
+    except Exception:
+        pass
+    return "PCLink Phone"
+
+
+def _open_linux_url(url: str) -> None:
+    if url.startswith("webdav://"):
+        if shutil.which("dolphin"):
+            subprocess.Popen(["dolphin", url])
+        elif shutil.which("kioclient"):
+            subprocess.Popen(["kioclient", "exec", url])
+        elif shutil.which("kioclient5"):
+            subprocess.Popen(["kioclient5", "exec", url])
+        elif shutil.which("xdg-open"):
+            subprocess.Popen(["xdg-open", url])
+        else:
+            raise HTTPException(
+                status_code=501,
+                detail="No supported KDE file manager (dolphin/kioclient/xdg-open) found.",
+            )
+    elif shutil.which("xdg-open"):
+        subprocess.Popen(["xdg-open", url])
+    else:
+        raise HTTPException(
+            status_code=501,
+            detail="No supported file manager opener (xdg-open) found.",
+        )
+
+
+def _mount_linux_dav(device_id: str, port: int) -> dict:
+    label = _get_device_label(device_id)
+    if _is_kde_desktop():
+        webdav_url = f"webdav://127.0.0.1:{port}/phone/dav/{device_id}/"
+        _update_kde_places(webdav_url, label, add=True)
+        _open_linux_url(webdav_url)
+        info = {
+            "mounted": True,
+            "drive": None,
+            "url": webdav_url,
+            "label": label,
+            "platform": "linux",
+        }
+        _mounted_drives[device_id] = info
+        return info
+        if shutil.which("dolphin"):
+            subprocess.Popen(["dolphin", webdav_url])
+        elif shutil.which("kioclient"):
+            subprocess.Popen(["kioclient", "exec", webdav_url])
+        elif shutil.which("kioclient5"):
+            subprocess.Popen(["kioclient5", "exec", webdav_url])
+        elif shutil.which("xdg-open"):
+            subprocess.Popen(["xdg-open", webdav_url])
+        else:
+            raise HTTPException(
+                status_code=501,
+                detail="No supported KDE file manager (dolphin/kioclient/xdg-open) found.",
+            )
+        info = {"mounted": True, "drive": None, "url": webdav_url, "platform": "linux"}
+        _mounted_drives[device_id] = info
+        return info
+
+    dav_url = f"dav://127.0.0.1:{port}/phone/dav/{device_id}/"
+    if shutil.which("gio"):
+        subprocess.run(
+            ["gio", "mount", dav_url], capture_output=True, text=True, timeout=10
+        )
+        if shutil.which("xdg-open"):
+            subprocess.Popen(["xdg-open", dav_url])
+    elif shutil.which("xdg-open"):
+        subprocess.Popen(["xdg-open", dav_url])
+    else:
+        raise HTTPException(
+            status_code=501,
+            detail="No supported file manager mount tool (gio/xdg-open) found.",
+        )
+
+    info = {
+        "mounted": True,
+        "drive": None,
+        "url": dav_url,
+        "label": label,
+        "platform": "linux",
+    }
+    _mounted_drives[device_id] = info
+    return info
+
+
+def _unmount_linux_dav(device_id: str, port: int) -> dict:
+    existing = _mounted_drives.pop(device_id, None)
+    url = (existing or {}).get(
+        "url"
+    ) or f"dav://127.0.0.1:{port}/phone/dav/{device_id}/"
+    if url.startswith("webdav://"):
+        _update_kde_places(url, "PCLink Phone", add=False)
+    elif url.startswith("dav://") and shutil.which("gio"):
+        subprocess.run(
+            ["gio", "mount", "-u", url], capture_output=True, text=True, timeout=10
+        )
+    return {"mounted": False, "drive": None, "platform": "linux"}
+
+
+@router.get("/.mount-status")
+async def get_mount_status(request: Request, device_id: Optional[str] = None):
+    _, resolved_id, _ = get_active_phone_details(device_id)
+    if not resolved_id:
+        return {"mounted": False, "drive": None, "platform": sys.platform}
+
+    entry = _mounted_drives.get(resolved_id)
+    if not entry:
+        return {"mounted": False, "drive": None, "platform": sys.platform}
+
+    if sys.platform == "win32":
+        drive = entry.get("drive", "")
+        url = entry.get("url", "")
+        if not await anyio.to_thread.run_sync(_is_windows_drive_mounted, drive, url):
+            _mounted_drives.pop(resolved_id, None)
+            return {"mounted": False, "drive": None, "platform": "win32"}
+
+    return entry
+
+
+@router.post("/.mount")
+async def mount_phone_storage(request: Request, device_id: Optional[str] = None):
+    phone_ip, resolved_id, api_key = get_active_phone_details(device_id)
+    if not phone_ip or not resolved_id:
+        raise HTTPException(status_code=404, detail="No active phone connected")
+
+    # Quick probe to ensure the phone's WebDAV server is reachable
+    try:
+        probe = await anyio.to_thread.run_sync(
+            lambda: requests.request(
+                "OPTIONS",
+                _webdav_url(phone_ip, "/"),
+                headers=_webdav_headers(api_key),
+                auth=_webdav_auth(resolved_id),
+                timeout=5,
+            )
+        )
+        if probe.status_code >= 500:
+            raise HTTPException(status_code=502, detail="Phone WebDAV server error")
+    except requests.RequestException as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Phone WebDAV server is unreachable: {exc}",
+        )
+
+    port = await anyio.to_thread.run_sync(_ensure_loopback_dav_server)
+    http_url = f"http://127.0.0.1:{port}/phone/dav/{resolved_id}/"
+
+    if sys.platform == "win32":
+        return await anyio.to_thread.run_sync(
+            _mount_windows_drive, resolved_id, http_url
+        )
+    if sys.platform.startswith("linux"):
+        return await anyio.to_thread.run_sync(_mount_linux_dav, resolved_id, port)
+    if sys.platform == "darwin":
+        await anyio.to_thread.run_sync(lambda: subprocess.Popen(["open", http_url]))
+        info = {"mounted": True, "drive": None, "url": http_url, "platform": "darwin"}
+        _mounted_drives[resolved_id] = info
+        return info
+
+    raise HTTPException(status_code=501, detail=f"Unsupported OS: {sys.platform}")
+
+
+@router.post("/.open")
+async def open_mounted_phone_storage(request: Request, device_id: Optional[str] = None):
+    _, resolved_id, _ = get_active_phone_details(device_id)
+    if not resolved_id:
+        raise HTTPException(status_code=404, detail="No active phone connected")
+
+    entry = _mounted_drives.get(resolved_id)
+    if not entry:
+        return await mount_phone_storage(request, device_id=resolved_id)
+
+    if sys.platform == "win32":
+        drive = entry.get("drive", "")
+        url = entry.get("url", "")
+        if await anyio.to_thread.run_sync(_is_windows_drive_mounted, drive, url):
+            await anyio.to_thread.run_sync(
+                lambda: subprocess.Popen(["explorer.exe", f"{drive}\\"])
+            )
+            return entry
+        return await mount_phone_storage(request, device_id=resolved_id)
+
+    if sys.platform.startswith("linux"):
+        url = entry.get("url")
+        if url:
+            await anyio.to_thread.run_sync(_open_linux_url, url)
+            return entry
+        return await mount_phone_storage(request, device_id=resolved_id)
+
+    if sys.platform == "darwin":
+        url = entry.get("url")
+        if url:
+            await anyio.to_thread.run_sync(lambda: subprocess.Popen(["open", url]))
+            return entry
+
+    return await mount_phone_storage(request, device_id=resolved_id)
+
+
+@router.post("/.unmount")
+async def unmount_phone_storage(request: Request, device_id: Optional[str] = None):
+    _, resolved_id, _ = get_active_phone_details(device_id)
+    if not resolved_id:
+        return {"mounted": False, "drive": None, "platform": sys.platform}
+
+    port = _dav_loopback_port or 38082
+    if sys.platform == "win32":
+        return await anyio.to_thread.run_sync(_unmount_windows_drive, resolved_id)
+    if sys.platform.startswith("linux"):
+        return await anyio.to_thread.run_sync(_unmount_linux_dav, resolved_id, port)
+    _mounted_drives.pop(resolved_id, None)
+    return {"mounted": False, "drive": None, "platform": sys.platform}
+
+
+@dav_router.api_route(
+    "/{device_id}",
+    methods=[
+        "GET",
+        "HEAD",
+        "PUT",
+        "DELETE",
+        "PROPFIND",
+        "PROPPATCH",
+        "OPTIONS",
+        "MKCOL",
+        "MOVE",
+        "COPY",
+        "LOCK",
+        "UNLOCK",
+    ],
+)
+@dav_router.api_route(
+    "/{device_id}/{path:path}",
+    methods=[
+        "GET",
+        "HEAD",
+        "PUT",
+        "DELETE",
+        "PROPFIND",
+        "PROPPATCH",
+        "OPTIONS",
+        "MKCOL",
+        "MOVE",
+        "COPY",
+        "LOCK",
+        "UNLOCK",
+    ],
+)
+async def native_webdav_mount(request: Request, device_id: str, path: str = ""):
+    """Loopback-only WebDAV endpoint for native OS file managers (Explorer, gio, Dolphin)."""
+    _ensure_loopback(request)
+
+    if not config_manager.get("services", {}).get("files_read", True):
+        raise HTTPException(status_code=403, detail="Phone files service is disabled")
+
+    phone_ip, resolved_id, api_key = _get_exact_phone_details(device_id)
+    if not phone_ip or not resolved_id:
+        raise HTTPException(status_code=404, detail="Device not connected")
+
+    method = request.method
+    mount_prefix = f"/phone/dav/{device_id}"
+    full_href = f"{mount_prefix}/{path.lstrip('/')}" if path else f"{mount_prefix}/"
+
+    if method == "LOCK":
+        token = f"urn:uuid:{uuid.uuid4()}"
+        return Response(
+            content=_build_lock_xml(token, full_href),
+            status_code=200,
+            media_type="application/xml; charset=utf-8",
+            headers={"Lock-Token": f"<{token}>"},
+        )
+    if method == "UNLOCK":
+        return Response(status_code=204)
+    if method == "PROPPATCH":
+        return Response(
+            content=_build_proppatch_xml(full_href),
+            status_code=207,
+            media_type="application/xml; charset=utf-8",
+        )
+
+    url = _webdav_url(phone_ip, path)
+    excluded_req = {"host", "content-length", "authorization", "connection"}
+    headers = {
+        k: v for k, v in request.headers.items() if k.lower() not in excluded_req
+    }
+    if api_key:
+        headers["x-pclink-token"] = api_key
+
+    if method == "PROPFIND" and headers.get("Depth", "").lower() == "infinity":
+        headers["Depth"] = "1"
+
+    if method in ("MOVE", "COPY"):
+        dest = headers.pop("destination", None) or headers.pop("Destination", None)
+        if dest:
+            headers["Destination"] = _rewrite_destination_header(
+                dest, phone_ip, mount_prefix
+            )
+        headers["Overwrite"] = headers.pop("overwrite", headers.pop("Overwrite", "T"))
+
+    body = await request.body()
+    timeout = 120.0 if method == "PUT" else 20.0
+
+    try:
+        resp = await anyio.to_thread.run_sync(
+            lambda: requests.request(
+                method=method,
+                url=url,
+                headers=headers,
+                data=body,
+                auth=_webdav_auth(resolved_id),
+                stream=(method == "GET"),
+                timeout=timeout,
+            )
+        )
+    except requests.RequestException as exc:
+        raise HTTPException(status_code=502, detail=f"Phone unreachable: {exc}")
+
+    excluded_resp = {
+        "content-encoding",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+    }
+    resp_headers = {
+        k: v for k, v in resp.headers.items() if k.lower() not in excluded_resp
+    }
+
+    if method == "OPTIONS":
+        resp_headers["DAV"] = "1, 2"
+        resp_headers["MS-Author-Via"] = "DAV"
+        allow = resp_headers.get("Allow", "")
+        if "PUT" in allow:
+            for extra in ("MOVE", "COPY", "LOCK", "UNLOCK", "PROPPATCH"):
+                if extra not in allow:
+                    allow = f"{allow}, {extra}" if allow else extra
+            resp_headers["Allow"] = allow
+        resp.close()
+        return Response(status_code=resp.status_code, headers=resp_headers)
+
+    if method == "PROPFIND" and resp.status_code == 207:
+        try:
+            rewritten = _rewrite_propfind_xml(resp.content, mount_prefix)
+            return Response(
+                content=rewritten,
+                status_code=207,
+                media_type="application/xml; charset=utf-8",
+                headers=resp_headers,
+            )
+        finally:
+            resp.close()
+
+    if method == "GET" and resp.status_code < 400:
+
+        def generate():
+            try:
+                for chunk in resp.iter_content(chunk_size=65536):
+                    yield chunk
+            finally:
+                resp.close()
+
+        return StreamingResponse(
+            generate(), status_code=resp.status_code, headers=resp_headers
+        )
+
+    try:
+        return Response(
+            content=resp.content, status_code=resp.status_code, headers=resp_headers
+        )
+    finally:
+        resp.close()
 
 
 @router.api_route("/.zip-download", methods=["GET", "POST"])

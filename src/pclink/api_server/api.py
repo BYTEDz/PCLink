@@ -27,7 +27,10 @@ from .routers.file_browser import router as file_browser_router
 from .routers.input import router as input_router
 from .routers.macros import router as macro_router
 from .routers.media import router as media_router
-from .routers.phone_files import router as phone_file_router
+from .routers.phone_files import (
+    dav_router as phone_dav_router,
+    router as phone_file_router,
+)
 from .routers.services_management import router as services_router
 from .routers.system import info_router, system_router
 from .routers.terminal import create_terminal_router
@@ -304,6 +307,11 @@ def create_api_app(controller_instance, connected_devices: Dict) -> FastAPI:
         prefix="/phone/files",
         tags=["Phone Files"],
         dependencies=MOBILE_API,
+    )
+    app.include_router(
+        phone_dav_router,
+        prefix="/phone/dav",
+        tags=["Phone WebDAV Mount"],
     )
     app.include_router(
         system_router, prefix="/system", tags=["System"], dependencies=MOBILE_API
