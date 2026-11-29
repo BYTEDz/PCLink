@@ -22,6 +22,7 @@ from urllib.parse import quote, unquote, urlparse
 
 import anyio
 import requests
+from requests.adapters import HTTPAdapter
 import uvicorn
 from fastapi import APIRouter, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
@@ -40,6 +41,11 @@ _dav_loopback_port: Optional[int] = None
 
 _MAX_ZIP_ENTRIES = 5000
 _MAX_ZIP_SOURCES = 500
+
+_http_session = requests.Session()
+_http_adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32)
+_http_session.mount("http://", _http_adapter)
+_http_session.mount("https://", _http_adapter)
 
 
 def _webdav_url(phone_ip: str, path: str) -> str:
@@ -960,7 +966,7 @@ async def _forward_streaming_put(
     feeder_task = asyncio.create_task(_feed_stream())
     try:
         return await anyio.to_thread.run_sync(
-            lambda: requests.request(
+            lambda: _http_session.request(
                 method="PUT",
                 url=url,
                 headers=headers,
@@ -1083,7 +1089,7 @@ async def native_webdav_mount(request: Request, device_id: str, path: str = ""):
         body = b"" if content_length == "0" else await request.body()
         try:
             resp = await anyio.to_thread.run_sync(
-                lambda: requests.request(
+                lambda: _http_session.request(
                     method=method,
                     url=url,
                     headers=headers,
@@ -1299,7 +1305,7 @@ async def proxy_webdav(request: Request, path: str):
             max_retries = 3
 
             def make_request():
-                return requests.request(
+                return _http_session.request(
                     method=method,
                     url=url,
                     headers=headers,
@@ -1409,7 +1415,7 @@ async def proxy_webdav(request: Request, path: str):
 
             def generate():
                 try:
-                    for chunk in resp.iter_content(chunk_size=8192):
+                    for chunk in resp.iter_content(chunk_size=65536):
                         yield chunk
                 finally:
                     resp.close()

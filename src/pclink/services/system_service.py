@@ -240,7 +240,7 @@ class SystemService:
                 if mobile_manager.active_connections:
                     await asyncio.sleep(1.0)
                 else:
-                    await asyncio.sleep(3.0)
+                    await asyncio.sleep(10.0)
             except Exception as e:
                 log.debug(f"Telemetry collection error: {e}")
                 await asyncio.sleep(5)
@@ -500,7 +500,7 @@ class SystemService:
     def _safe_get_cpu_metrics(self, freq) -> Dict[str, Any]:
         def _probe():
             return {
-                "percent": psutil.cpu_percent(interval=0.1),
+                "percent": psutil.cpu_percent(interval=None),
                 "per_cpu_percent": psutil.cpu_percent(interval=None, percpu=True),
                 "physical_cores": psutil.cpu_count(logical=False),
                 "total_cores": psutil.cpu_count(logical=True),

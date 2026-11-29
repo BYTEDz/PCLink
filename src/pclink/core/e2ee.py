@@ -3,6 +3,7 @@
 # Copyright (C) 2025 AZHAR ZOUHIR / BYTEDz
 
 import os
+from functools import lru_cache
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
@@ -12,6 +13,7 @@ E2EE_SALT = b"pclink-e2ee-payload-salt-v1"
 E2EE_INFO = b"pclink-aes-256-gcm"
 
 
+@lru_cache(maxsize=128)
 def derive_e2ee_key(api_key: str) -> bytes:
     """Derives a deterministic 32-byte AES-GCM key from the pairing API key using HKDF-SHA256."""
     hkdf = HKDF(

@@ -486,7 +486,7 @@ async def download(request: Request, path: str = Query(...)):
         chunk_len = (end - start) + 1
         quoted = urllib.parse.quote(p.name)
         return StreamingResponse(
-            file_service.get_file_iterator(p, start, end),
+            file_service.get_file_iterator(p, start, end, chunk_size=262144),
             status_code=206,
             headers={
                 "Accept-Ranges": "bytes",

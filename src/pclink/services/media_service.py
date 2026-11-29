@@ -274,10 +274,7 @@ class MediaService:
 
     async def get_media_info(self) -> Dict[str, Any]:
         now = time.time()
-        if (
-            self._cache["data"].get("title") != "Nothing Playing"
-            and now - self._cache["timestamp"] < _MEDIA_CACHE_TTL
-        ):
+        if now - self._cache["timestamp"] < _MEDIA_CACHE_TTL:
             return self._cache["data"]
 
         if sys.platform == "win32":

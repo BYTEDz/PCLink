@@ -210,6 +210,8 @@ class DeviceManager:
         self._lock = threading.RLock()
         self._is_recovering: bool = False
         self._last_seen_persisted: Dict[str, float] = {}
+        self._cache_by_id: Dict[str, Device] = {}
+        self._cache_by_key: Dict[str, Device] = {}
         self._init_database()
 
     def _recover_corrupted_db(self, exc: Exception):
@@ -424,6 +426,10 @@ class DeviceManager:
             self._last_seen_persisted.pop(device_id, None)
 
         if deleted:
+            with self._lock:
+                dev = self._cache_by_id.pop(device_id, None)
+                if dev and dev.api_key:
+                    self._cache_by_key.pop(dev.api_key, None)
             log.info(f"Revoked device: {device_id}")
         return deleted
 
@@ -511,18 +517,40 @@ class DeviceManager:
             return cursor.rowcount > 0
 
     def get_device_by_id(self, device_id: str) -> Optional[Device]:
-        with self._lock, self._get_connection() as conn:
-            cursor = conn.execute(
-                "SELECT * FROM devices WHERE device_id = ?", (device_id,)
-            )
-            row = cursor.fetchone()
-            return Device.from_dict(dict(row)) if row else None
+        with self._lock:
+            cached = self._cache_by_id.get(device_id)
+            if cached is not None:
+                return cached
+            with self._get_connection() as conn:
+                cursor = conn.execute(
+                    "SELECT * FROM devices WHERE device_id = ?", (device_id,)
+                )
+                row = cursor.fetchone()
+                if not row:
+                    return None
+                dev = Device.from_dict(dict(row))
+                self._cache_by_id[dev.device_id] = dev
+                if dev.api_key:
+                    self._cache_by_key[dev.api_key] = dev
+                return dev
 
     def get_device_by_api_key(self, api_key: str) -> Optional[Device]:
-        with self._lock, self._get_connection() as conn:
-            cursor = conn.execute("SELECT * FROM devices WHERE api_key = ?", (api_key,))
-            row = cursor.fetchone()
-            return Device.from_dict(dict(row)) if row else None
+        with self._lock:
+            cached = self._cache_by_key.get(api_key)
+            if cached is not None:
+                return cached
+            with self._get_connection() as conn:
+                cursor = conn.execute(
+                    "SELECT * FROM devices WHERE api_key = ?", (api_key,)
+                )
+                row = cursor.fetchone()
+                if not row:
+                    return None
+                dev = Device.from_dict(dict(row))
+                self._cache_by_id[dev.device_id] = dev
+                if dev.api_key:
+                    self._cache_by_key[dev.api_key] = dev
+                return dev
 
     def update_device_ip(self, device_id: str, new_ip: str) -> bool:
         with self._lock:
@@ -577,6 +605,9 @@ class DeviceManager:
             conn.commit()
 
         if deleted > 0:
+            with self._lock:
+                self._cache_by_id.clear()
+                self._cache_by_key.clear()
             log.info(f"Cleaned up {deleted} old device records")
         return deleted
 
@@ -608,6 +639,10 @@ class DeviceManager:
                 ),
             )
             conn.commit()
+        with self._lock:
+            self._cache_by_id[device.device_id] = device
+            if device.api_key:
+                self._cache_by_key[device.api_key] = device
 
     def _log_ip_change(self, device_id: str, old_ip: str, new_ip: str):
         with self._get_connection() as conn:
