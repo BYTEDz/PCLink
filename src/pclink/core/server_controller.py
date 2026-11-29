@@ -73,6 +73,16 @@ def create_control_api(controller, shutdown_callback):
 
         return tunnel_service.get_status()
 
+    @router.post("/send-progress")
+    def update_send_progress(payload: dict):
+        if controller.tray_manager:
+            controller.tray_manager.update_transfer_progress(
+                active=bool(payload.get("active", False)),
+                text=str(payload.get("text", "")),
+                percent=int(payload.get("percent", 0)),
+            )
+        return {"ok": True}
+
     @router.get("/active-phone")
     def get_active_phone(device_id: Optional[str] = None):
         from ..api_server.ws_manager import mobile_manager

@@ -26,13 +26,7 @@ class BaseNotifier:
     def is_available(self) -> bool:
         return False
 
-    def show(
-        self,
-        title: str,
-        message: str,
-        icon: Optional[str] = None,
-        replace_key: Optional[str] = None,
-    ) -> bool:
+    def show(self, title: str, message: str, icon: Optional[str] = None) -> bool:
         return False
 
     def show_actionable(self, title: str, message: str, url: str) -> bool:
@@ -61,13 +55,7 @@ class WindowsNotifier(BaseNotifier):
     def is_available(self) -> bool:
         return self.available
 
-    def show(
-        self,
-        title: str,
-        message: str,
-        icon: Optional[str] = None,
-        replace_key: Optional[str] = None,
-    ) -> bool:
+    def show(self, title: str, message: str, icon: Optional[str] = None) -> bool:
         return self._send_toast(title, message, None)
 
     def show_actionable(self, title: str, message: str, url: str) -> bool:
@@ -104,7 +92,6 @@ class LinuxNotifier(BaseNotifier):
         super().__init__()
         self.available = False
         self.use_gi = False
-        self._active_notifications = {}
         self._ensure_dbus_env()
 
         try:
@@ -136,14 +123,8 @@ class LinuxNotifier(BaseNotifier):
     def is_available(self) -> bool:
         return self.available
 
-    def show(
-        self,
-        title: str,
-        message: str,
-        icon: Optional[str] = None,
-        replace_key: Optional[str] = None,
-    ) -> bool:
-        return self._dispatch(title, message, None, icon=icon, replace_key=replace_key)
+    def show(self, title: str, message: str, icon: Optional[str] = None) -> bool:
+        return self._dispatch(title, message, None, icon=icon)
 
     def show_actionable(self, title: str, message: str, url: str) -> bool:
         return self._dispatch(title, message, url)
@@ -154,7 +135,6 @@ class LinuxNotifier(BaseNotifier):
         message: str,
         url: Optional[str],
         icon: Optional[str] = None,
-        replace_key: Optional[str] = None,
     ) -> bool:
         if not self.available:
             return False
@@ -165,13 +145,7 @@ class LinuxNotifier(BaseNotifier):
             try:
                 import webbrowser
 
-                n = self._active_notifications.get(replace_key) if replace_key else None
-                if n is not None:
-                    n.update(title, message, icon_arg)
-                else:
-                    n = self.Notify.Notification.new(title, message, icon_arg)
-                    if replace_key:
-                        self._active_notifications[replace_key] = n
+                n = self.Notify.Notification.new(title, message, icon_arg)
                 n.set_hint("desktop-entry", "pclink")
                 if url:
                     n.set_urgency(self.Notify.Urgency.CRITICAL)
@@ -186,9 +160,7 @@ class LinuxNotifier(BaseNotifier):
             except Exception as e:
                 log.error(f"gi notify failed: {e}")
                 self.use_gi = False  # fallback to binary next time
-                return self._dispatch(
-                    title, message, url, icon=icon, replace_key=replace_key
-                )
+                return self._dispatch(title, message, url, icon=icon)
         else:
             try:
                 cmd = [

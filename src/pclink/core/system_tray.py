@@ -70,6 +70,8 @@ class SystemTrayManager:
 
         self.gtk_item_start = None
         self.gtk_item_stop = None
+        self.gtk_item_transfer = None
+        self._transfer_badge_active = False
 
         self._check_linux_tray_support()
 
@@ -215,6 +217,11 @@ class SystemTrayManager:
             self.indicator.set_icon_full(icon_path, "PCLink")
 
             menu = Gtk.Menu()
+            self.gtk_item_transfer = Gtk.MenuItem(label="")
+            self.gtk_item_transfer.set_sensitive(False)
+            self.gtk_item_transfer.set_no_show_all(True)
+            menu.append(self.gtk_item_transfer)
+
             item_webui = Gtk.MenuItem(label="Open Web UI")
             item_webui.connect("activate", self._linux_open_web_ui)
             menu.append(item_webui)
@@ -380,6 +387,88 @@ class SystemTrayManager:
 
     def _linux_quit(self, widget):
         self.quit_application()
+
+    def _render_transfer_badge_icon(self):
+        """Render the tray icon with a crisp corner activity badge."""
+        from PIL import Image, ImageDraw
+
+        base = Image.open(self._get_tray_icon_path()).convert("RGBA")
+        w, h = base.size
+        draw = ImageDraw.Draw(base)
+
+        radius = max(4, w // 6)
+        cx = w - radius - max(1, w // 24)
+        cy = h - radius - max(1, h // 24)
+        border = max(2, w // 32)
+
+        # Outer dark ring for contrast on any theme
+        draw.ellipse(
+            [
+                cx - radius - border,
+                cy - radius - border,
+                cx + radius + border,
+                cy + radius + border,
+            ],
+            fill=(15, 23, 42, 240),
+        )
+        # Inner cyan activity dot
+        draw.ellipse(
+            [cx - radius, cy - radius, cx + radius, cy + radius],
+            fill=(0, 215, 255, 255),
+        )
+        return base
+
+    def update_transfer_progress(self, active: bool, text: str = "", percent: int = 0):
+        """Update the tray icon badge, label, and tooltip to show live transfer progress."""
+        if self.use_linux_native and self.indicator:
+
+            def _apply():
+                if active:
+                    self.indicator.set_label(f" {percent}%", " 100%")
+                    if self.gtk_item_transfer:
+                        self.gtk_item_transfer.set_label(text)
+                        self.gtk_item_transfer.show()
+                    if not self._transfer_badge_active:
+                        self._transfer_badge_active = True
+                        try:
+                            from . import constants
+
+                            badge_path = (
+                                constants.APP_DATA_PATH / ".tray_transfer_badge.png"
+                            )
+                            self._render_transfer_badge_icon().save(badge_path)
+                            self.indicator.set_icon_full(
+                                str(badge_path.absolute()), "PCLink"
+                            )
+                        except Exception as e:
+                            log.debug(f"Failed to render tray badge: {e}")
+                else:
+                    self.indicator.set_label("", "")
+                    if self.gtk_item_transfer:
+                        self.gtk_item_transfer.hide()
+                    if self._transfer_badge_active:
+                        self._transfer_badge_active = False
+                        try:
+                            icon_path = str(self._get_tray_icon_path().absolute())
+                            self.indicator.set_icon_full(icon_path, "PCLink")
+                        except Exception:
+                            pass
+                return False
+
+            GLib.idle_add(_apply)
+        elif self.icon:
+            self.icon.title = f"PCLink — {text}" if active else "PCLink Server"
+            try:
+                if active and not self._transfer_badge_active:
+                    self._transfer_badge_active = True
+                    self.icon.icon = self._render_transfer_badge_icon()
+                elif not active and self._transfer_badge_active:
+                    self._transfer_badge_active = False
+                    from PIL import Image
+
+                    self.icon.icon = Image.open(self._get_tray_icon_path())
+            except Exception as e:
+                log.debug(f"Failed to update pystray badge: {e}")
 
     def is_tray_available(self):
         return (self.use_linux_native and self.indicator is not None) or (

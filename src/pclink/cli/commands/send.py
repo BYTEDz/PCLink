@@ -8,10 +8,10 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import quote
-
 import click
 import requests
 
@@ -24,18 +24,24 @@ _ = gettext.gettext
 _notifier_instance = None
 
 
-def _notify(
-    title: str,
-    message: str,
-    icon: Optional[str] = None,
-    replace_key: Optional[str] = None,
-) -> None:
+def _notify(title: str, message: str, icon: Optional[str] = None) -> None:
     global _notifier_instance
     try:
         if _notifier_instance is None:
             _notifier_instance = get_system_notifier()
         if _notifier_instance.is_available():
-            _notifier_instance.show(title, message, icon=icon, replace_key=replace_key)
+            _notifier_instance.show(title, message, icon=icon)
+    except Exception:
+        pass
+
+
+def _report_tray_progress(active: bool, text: str = "", percent: int = 0) -> None:
+    try:
+        requests.post(
+            f"{CONTROL_API_URL}/send-progress",
+            json={"active": active, "text": text, "percent": percent},
+            timeout=0.3,
+        )
     except Exception:
         pass
 
@@ -249,18 +255,13 @@ def send_command(files: Tuple[str, ...], device: Optional[str]) -> None:
 
     if total == 1:
         fname = transfer_items[0][1]
-        start_title = _("Sending to {}...").format(device_name)
-        start_body = f"\u2068{fname}\u2069 ({size_str})"
         cli_msg = _("Sending {} ({}) to {}...").format(fname, size_str, device_name)
     else:
-        start_title = _("Sending {} files to {}...").format(total, device_name)
-        start_body = _("Total size: {}").format(size_str)
         cli_msg = _("Sending {} files ({}) to {}...").format(
             total, size_str, device_name
         )
-
-    _notify(start_title, start_body, icon="document-send", replace_key="pclink-send")
     click.secho(cli_msg, fg="cyan")
+    _report_tray_progress(True, f"Sending to {device_name} (0%)", 0)
 
     base_url = f"http://{phone_ip}:38081"
     auth = ("pclink", device_id)
@@ -269,28 +270,74 @@ def send_command(files: Tuple[str, ...], device: Optional[str]) -> None:
     _ensure_remote_dir(base_url, "Download/PCLink", auth, headers)
 
     sent_count = 0
+    bytes_sent_total = 0
+    transfer_start = time.monotonic()
+    last_notify_time = transfer_start
     errors: List[str] = []
 
-    for local_path, rel_path in transfer_items:
-        target_rel = f"Download/PCLink/{rel_path.lstrip('/')}"
-        target_url = f"{base_url}/{quote(target_rel, safe='/')}"
-        try:
-            with open(local_path, "rb") as f:
-                resp = requests.put(
-                    target_url,
-                    data=f,
-                    auth=auth,
-                    headers=headers,
-                    timeout=120,
-                )
-            if 200 <= resp.status_code < 300:
-                sent_count += 1
-            elif resp.status_code == 403:
-                errors.append(f"{rel_path}: {_('Phone storage is in Read-Only mode')}")
-            else:
-                errors.append(f"{rel_path}: HTTP {resp.status_code}")
-        except requests.RequestException as e:
-            errors.append(f"{rel_path}: {e}")
+    class _ProgressFile:
+        def __init__(self, file_obj, size: int, display_name: str):
+            self._f = file_obj
+            self._size = size
+            self._display_name = display_name
+
+        def __len__(self) -> int:
+            return self._size
+
+        def read(self, size: int = -1) -> bytes:
+            nonlocal bytes_sent_total, last_notify_time
+            chunk = self._f.read(size)
+            if chunk:
+                bytes_sent_total += len(chunk)
+                now = time.monotonic()
+                if total_bytes > 0 and (now - last_notify_time) >= 0.4:
+                    last_notify_time = now
+                    pct = min(99, int((bytes_sent_total * 100) / total_bytes))
+                    elapsed = max(0.1, now - transfer_start)
+                    speed_mb = (bytes_sent_total / (1024 * 1024)) / elapsed
+                    _report_tray_progress(
+                        True,
+                        f"Sending {self._display_name} ({pct}% • {speed_mb:.1f} MB/s)",
+                        pct,
+                    )
+            return chunk
+
+    try:
+        for local_path, rel_path in transfer_items:
+            target_rel = f"Download/PCLink/{rel_path.lstrip('/')}"
+            target_url = f"{base_url}/{quote(target_rel, safe='/')}"
+            file_size = local_path.stat().st_size
+
+            try:
+                if file_size == 0:
+                    resp = requests.put(
+                        target_url,
+                        data=b"",
+                        auth=auth,
+                        headers=headers,
+                        timeout=120,
+                    )
+                else:
+                    with open(local_path, "rb") as f:
+                        resp = requests.put(
+                            target_url,
+                            data=_ProgressFile(f, file_size, rel_path),
+                            auth=auth,
+                            headers=headers,
+                            timeout=120,
+                        )
+                if 200 <= resp.status_code < 300:
+                    sent_count += 1
+                elif resp.status_code == 403:
+                    errors.append(
+                        f"{rel_path}: {_('Phone storage is in Read-Only mode')}"
+                    )
+                else:
+                    errors.append(f"{rel_path}: HTTP {resp.status_code}")
+            except requests.RequestException as e:
+                errors.append(f"{rel_path}: {e}")
+    finally:
+        _report_tray_progress(False)
 
     if not errors and not missing:
         if total == 1:
@@ -306,7 +353,7 @@ def send_command(files: Tuple[str, ...], device: Optional[str]) -> None:
             cli_done = _("Sent {} files ({}) to {}.").format(
                 sent_count, size_str, device_name
             )
-        _notify(done_title, done_body, icon="emblem-default", replace_key="pclink-send")
+        _notify(done_title, done_body, icon="emblem-default")
         click.secho(f"✓ {cli_done}", fg="green", bold=True)
     else:
         if missing:
@@ -329,6 +376,6 @@ def send_command(files: Tuple[str, ...], device: Optional[str]) -> None:
             err_body = first_err
             cli_err = _("Failed to send files to {}: {}").format(device_name, first_err)
 
-        _notify(err_title, err_body, icon="dialog-error", replace_key="pclink-send")
+        _notify(err_title, err_body, icon="dialog-error")
         click.secho(f"✗ {cli_err}", fg="red", bold=True, err=True)
         sys.exit(1)

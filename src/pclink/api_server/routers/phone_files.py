@@ -987,23 +987,91 @@ async def native_webdav_mount(request: Request, device_id: str, path: str = ""):
             )
         headers["Overwrite"] = headers.pop("overwrite", headers.pop("Overwrite", "T"))
 
-    body = await request.body()
     timeout = 120.0 if method == "PUT" else 20.0
+    content_length = request.headers.get("content-length")
 
-    try:
-        resp = await anyio.to_thread.run_sync(
-            lambda: requests.request(
-                method=method,
-                url=url,
-                headers=headers,
-                data=body,
-                auth=_webdav_auth(resolved_id),
-                stream=(method == "GET"),
-                timeout=timeout,
+    if method == "PUT" and content_length != "0":
+        if content_length:
+            headers["Content-Length"] = content_length
+
+        _EOF = object()
+        chunk_queue: asyncio.Queue = asyncio.Queue(maxsize=16)
+        loop = asyncio.get_running_loop()
+        abort_event = threading.Event()
+
+        async def _feed_stream():
+            try:
+                async for chunk in request.stream():
+                    if abort_event.is_set():
+                        break
+                    if chunk:
+                        while not abort_event.is_set():
+                            try:
+                                await asyncio.wait_for(
+                                    chunk_queue.put(chunk), timeout=0.5
+                                )
+                                break
+                            except asyncio.TimeoutError:
+                                continue
+            except Exception as exc:
+                if not abort_event.is_set():
+                    await chunk_queue.put(exc)
+            finally:
+                if not abort_event.is_set():
+                    try:
+                        await asyncio.wait_for(chunk_queue.put(_EOF), timeout=1.0)
+                    except Exception:
+                        pass
+
+        def _body_iter():
+            try:
+                while True:
+                    item = asyncio.run_coroutine_threadsafe(
+                        chunk_queue.get(), loop
+                    ).result()
+                    if item is _EOF:
+                        break
+                    if isinstance(item, Exception):
+                        raise item
+                    yield item
+            finally:
+                abort_event.set()
+
+        feeder_task = asyncio.create_task(_feed_stream())
+        try:
+            resp = await anyio.to_thread.run_sync(
+                lambda: requests.request(
+                    method=method,
+                    url=url,
+                    headers=headers,
+                    data=_body_iter(),
+                    auth=_webdav_auth(resolved_id),
+                    timeout=timeout,
+                )
             )
-        )
-    except requests.RequestException as exc:
-        raise HTTPException(status_code=502, detail=f"Phone unreachable: {exc}")
+        except requests.RequestException as exc:
+            abort_event.set()
+            raise HTTPException(status_code=502, detail=f"Phone unreachable: {exc}")
+        finally:
+            abort_event.set()
+            if not feeder_task.done():
+                feeder_task.cancel()
+    else:
+        body = b"" if content_length == "0" else await request.body()
+        try:
+            resp = await anyio.to_thread.run_sync(
+                lambda: requests.request(
+                    method=method,
+                    url=url,
+                    headers=headers,
+                    data=body,
+                    auth=_webdav_auth(resolved_id),
+                    stream=(method == "GET"),
+                    timeout=timeout,
+                )
+            )
+        except requests.RequestException as exc:
+            raise HTTPException(status_code=502, detail=f"Phone unreachable: {exc}")
 
     excluded_resp = {
         "content-encoding",
