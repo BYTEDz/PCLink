@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.2.1] - 2026-12-27
+
+### Features
+
+* Add WEB_AUTH dependency to pairing management routes and enforce command step permissions in macros by @Azhar_Zouhir in 2a298cc
+
+**Full Changelog**: https://github.com/BYTEDz/PCLink/compare/v5.2.0...v5.2.1
+
 ## [5.2.0] - 2026-11-29
 
 ### Features
