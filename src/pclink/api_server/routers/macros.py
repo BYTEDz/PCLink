@@ -10,11 +10,45 @@ from typing import Any, Dict, List, Literal, Optional
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
+from ...core.config import config_manager
 from ...core.extension_manager import ExtensionManager
 from ...services.macro_service import macro_service
+from .dependencies import extract_token, get_device_manager, verify_web_session
 
 log = logging.getLogger(__name__)
 router = APIRouter()
+
+
+async def _enforce_command_step_permission(
+    request: Request, actions: List[Dict[str, Any]]
+) -> None:
+    """Require the global terminal service and device terminal permission for shell command macro steps."""
+    if not any(step.get("type") == "command" for step in actions):
+        return
+
+    global_services = config_manager.get("services", {})
+    if not global_services.get("terminal", False):
+        raise HTTPException(
+            status_code=403,
+            detail="The 'terminal' service is currently disabled globally.",
+        )
+
+    try:
+        if await verify_web_session(request):
+            return
+    except HTTPException:
+        pass
+
+    token = extract_token(request)
+    if token:
+        device = get_device_manager(request).get_device_by_api_key(token)
+        if device and device.is_approved and "terminal" in device.permissions:
+            return
+
+    raise HTTPException(
+        status_code=403,
+        detail="PERMISSION_DENIED",
+    )
 
 
 class Action(BaseModel):
@@ -326,13 +360,14 @@ async def get_available_actions():
 
 @router.post("/execute")
 async def execute_macro(request: Request, macro: Macro):
+    actions = [a.model_dump() for a in macro.actions]
+    await _enforce_command_step_permission(request, actions)
+
     tray_manager = getattr(request.app.state, "tray_manager", None)
     if tray_manager:
         macro_service.set_notification_handler(tray_manager.show_notification)
 
-    await macro_service.execute_macro(
-        macro.name, [a.model_dump() for a in macro.actions]
-    )
+    await macro_service.execute_macro(macro.name, actions)
     return {"status": "success"}
 
 
@@ -341,6 +376,8 @@ async def run_macro(macro_id: str, request: Request):
     macro = next((m for m in macro_service.get_macros() if m["id"] == macro_id), None)
     if not macro:
         raise HTTPException(404, detail="Macro not found")
+
+    await _enforce_command_step_permission(request, macro.get("actions", []))
 
     tray_manager = getattr(request.app.state, "tray_manager", None)
     if tray_manager:

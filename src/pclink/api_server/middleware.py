@@ -57,6 +57,7 @@ SERVICE_PERMISSION_MAP = {
 # Endpoints strictly blocked from receiving traffic over WAN relays
 WAN_BLOCKED_PREFIXES = (
     "/pairing",
+    "/ui/pairing",
     "/relay/activate",
     "/qr-payload",
     "/docs",

@@ -707,7 +707,7 @@ async def update_transfer_cleanup_config(request: Request):
     return {"status": "success", "threshold": threshold}
 
 
-@mgmt_router.get("/ui/pairing/list")
+@mgmt_router.get("/ui/pairing/list", dependencies=[WEB_AUTH])
 async def list_pending_pairings(request: Request):
     return {"requests": pairing_service.get_pending_requests()}
 

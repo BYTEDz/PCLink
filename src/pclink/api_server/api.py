@@ -259,7 +259,7 @@ def create_api_app(controller_instance, connected_devices: Dict) -> FastAPI:
     app.include_router(server_mgmt)
 
     app.include_router(devices_router)
-    app.include_router(pairing_mgmt)
+    app.include_router(pairing_mgmt, dependencies=[WEB_AUTH])
     app.include_router(pairing_mobile)
     app.include_router(repair_router, prefix="/ui/repair", dependencies=[WEB_AUTH])
 

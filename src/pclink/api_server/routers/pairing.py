@@ -10,9 +10,14 @@ from ...core.device_manager import device_manager
 from ...core.utils import get_cert_fingerprint
 from ...core.validators import ValidationError
 from ...services.pairing_service import pairing_service
+from .dependencies import WEB_AUTH
 
 log = logging.getLogger(__name__)
-mgmt_router = APIRouter(prefix="/ui/pairing", tags=["Pairing Management"])
+mgmt_router = APIRouter(
+    prefix="/ui/pairing",
+    tags=["Pairing Management"],
+    dependencies=[WEB_AUTH],
+)
 mobile_router = APIRouter(prefix="/pairing", tags=["Mobile Pairing"])
 
 
