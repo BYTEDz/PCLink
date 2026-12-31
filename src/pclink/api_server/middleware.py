@@ -15,7 +15,7 @@ from ..core.extension_db import extension_db
 from ..core.share_manager import share_manager
 from ..core.validators import ValidationError
 from .errors import error_response
-from .routers.dependencies import extract_token
+from .routers.dependencies import extract_token, is_gateway_verified_admin
 
 log = logging.getLogger(__name__)
 
@@ -299,19 +299,7 @@ async def service_enforcement_middleware(request: Request, call_next):
         session_token = request.cookies.get("pclink_session") or request.headers.get(
             "X-Session-Token"
         )
-        is_admin = False
-        import hmac
-        import os
-
-        if os.environ.get("PCLINK_HOST_MANAGED") == "1":
-            expected_secret = os.environ.get("PCLINK_INTERNAL_SECRET", "")
-            provided_secret = request.headers.get("x-internal-gateway-secret", "")
-            if (
-                expected_secret
-                and hmac.compare_digest(provided_secret, expected_secret)
-                and request.headers.get("x-internal-verified-admin") == "1"
-            ):
-                is_admin = True
+        is_admin = is_gateway_verified_admin(request)
 
         if not is_admin and session_token:
             from ..core.web_auth import web_auth_manager

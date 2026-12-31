@@ -83,6 +83,14 @@ impl HostStores {
             .unwrap_or(default_enabled)
     }
 
+    pub fn get_transfer_cleanup_days(&self) -> u64 {
+        std::fs::read_to_string(&self.config_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|value| value.get("transfer_cleanup_threshold")?.as_u64())
+            .unwrap_or(7)
+    }
+
     pub fn get_device_by_api_key(&self, api_key: &str) -> Option<DeviceRecord> {
         if api_key.is_empty() {
             return None;
@@ -144,6 +152,28 @@ impl HostStores {
             cache.by_key.insert(api_key.to_string(), rec.clone());
         }
         Some(rec)
+    }
+
+    pub fn get_device_name_by_id(&self, device_id: &str) -> Option<String> {
+        let mut conn_guard = self.devices_conn.lock().unwrap();
+        if conn_guard.is_none() && self.devices_db_path.exists() {
+            if let Ok(conn) = Connection::open_with_flags(
+                &self.devices_db_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+            ) {
+                let _ = conn.busy_timeout(std::time::Duration::from_secs(2));
+                *conn_guard = Some(conn);
+            }
+        }
+        conn_guard
+            .as_ref()?
+            .query_row(
+                "SELECT device_name FROM devices WHERE device_id = ?",
+                [device_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten()
     }
 
     pub fn validate_share_token(&self, token: &str, file_path: &str) -> bool {

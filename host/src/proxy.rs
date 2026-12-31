@@ -106,7 +106,16 @@ pub async fn proxy_http(state: Arc<AppState>, req: Request, peer: SocketAddr) ->
     let mut upstream_req = state.http_client.request(method, &target_url);
 
     for (name, value) in &parts.headers {
-        if is_hop_by_hop(name.as_str()) {
+        let lower = name.as_str().to_ascii_lowercase();
+        if is_hop_by_hop(&lower)
+            || matches!(
+                lower.as_str(),
+                "x-forwarded-for"
+                    | "x-forwarded-proto"
+                    | "x-pclink-host"
+                    | "x-internal-gateway-secret"
+            )
+        {
             continue;
         }
         upstream_req = upstream_req.header(name, value);

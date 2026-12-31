@@ -286,8 +286,9 @@ pub async fn security_middleware(
     }
 
     let response = next.run(req).await;
-    let is_streaming_download =
-        path.starts_with("/files/download") || path.starts_with("/files/stream");
+    let is_streaming_download = path == "/files/download"
+        || path.starts_with("/files/download/chunk/")
+        || path.starts_with("/files/stream");
     if let Some(aes_key) = e2ee_aes_key {
         if response.status().as_u16() < 400 && !is_streaming_download {
             let (mut parts, body) = response.into_parts();

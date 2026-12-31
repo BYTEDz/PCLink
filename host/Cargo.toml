@@ -22,6 +22,7 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 hkdf = "0.12"
 pbkdf2 = "0.12"
 sha2 = "0.10"
+md-5 = "0.10"
 aes-gcm = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 tracing = "0.1"

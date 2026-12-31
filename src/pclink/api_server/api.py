@@ -5,6 +5,7 @@
 import asyncio
 import gettext
 import logging
+import os
 import shutil
 import time
 from typing import Any, Dict
@@ -49,33 +50,39 @@ _ = gettext.gettext
 
 
 def create_api_app(controller_instance, connected_devices: Dict) -> FastAPI:
+    host_managed = os.environ.get("PCLINK_HOST_MANAGED") == "1"
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        from .routers.transfers import (
-            cleanup_stale_sessions,
-            restore_sessions_startup,
-        )
-
-        try:
-            result = await restore_sessions_startup()
-            log.info(
-                f"Session restoration: {result['restored_uploads']} up, {result['restored_downloads']} down"
+        if not host_managed:
+            from .routers.transfers import (
+                cleanup_stale_sessions,
+                restore_sessions_startup,
             )
 
-            async def periodic_cleanup():
-                from ..core.config import config_manager
+            try:
+                result = await restore_sessions_startup()
+                log.info(
+                    f"Session restoration: {result['restored_uploads']} up, "
+                    f"{result['restored_downloads']} down"
+                )
 
-                while True:
-                    await asyncio.sleep(3600)
-                    try:
-                        th = config_manager.get("transfer_cleanup_threshold", 7)
-                        await cleanup_stale_sessions(days=th)
-                    except Exception as e:
-                        log.error(f"Cleanup failed: {e}")
+                async def periodic_cleanup():
+                    from ..core.config import config_manager
 
-            asyncio.create_task(periodic_cleanup())
-        except Exception as e:
-            log.error(f"Startup restoration failed: {e}")
+                    while True:
+                        await asyncio.sleep(3600)
+                        try:
+                            threshold = config_manager.get(
+                                "transfer_cleanup_threshold", 7
+                            )
+                            await cleanup_stale_sessions(days=threshold)
+                        except Exception as e:
+                            log.error(f"Cleanup failed: {e}")
+
+                asyncio.create_task(periodic_cleanup())
+            except Exception as e:
+                log.error(f"Startup restoration failed: {e}")
 
         # Start WebSocket Broadcast Task
         from .routers.websocket_routes import broadcast_updates_task
@@ -290,15 +297,19 @@ def create_api_app(controller_instance, connected_devices: Dict) -> FastAPI:
     async def list_services_states():
         return {"services": config_manager.get("services", {})}
 
-    app.include_router(
-        upload_router, prefix="/files/upload", tags=["Uploads"], dependencies=MOBILE_API
-    )
-    app.include_router(
-        download_router,
-        prefix="/files/download",
-        tags=["Downloads"],
-        dependencies=MOBILE_API,
-    )
+    if not host_managed:
+        app.include_router(
+            upload_router,
+            prefix="/files/upload",
+            tags=["Uploads"],
+            dependencies=MOBILE_API,
+        )
+        app.include_router(
+            download_router,
+            prefix="/files/download",
+            tags=["Downloads"],
+            dependencies=MOBILE_API,
+        )
     app.include_router(
         file_browser_router, prefix="/files", tags=["Files"], dependencies=MOBILE_API
     )

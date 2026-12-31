@@ -146,6 +146,7 @@ def create_web_ui_router(app: FastAPI) -> APIRouter:
 
     @router.get("/", response_class=HTMLResponse)
     async def serve_web_ui(request: Request):
+        from ..api_server.routers.dependencies import is_gateway_verified_admin
         from ..core.web_auth import web_auth_manager
 
         context = {
@@ -160,6 +161,9 @@ def create_web_ui_router(app: FastAPI) -> APIRouter:
             )
             response.headers["Cache-Control"] = "no-store"
             return response
+
+        if is_gateway_verified_admin(request):
+            return render("base.html")
 
         if not web_auth_manager.is_setup_completed():
             return render("auth.html")

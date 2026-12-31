@@ -4,7 +4,9 @@
 
 import asyncio
 import gettext
+import hmac
 import logging
+import os
 from typing import Optional, Union
 
 from fastapi import Depends, Header, HTTPException, Query, Request, WebSocket
@@ -70,20 +72,23 @@ def extract_token(
     return None
 
 
+def is_gateway_verified_admin(conn: Union[Request, WebSocket]) -> bool:
+    """Return True when the Rust pclink-host gateway verified this admin session."""
+    if os.environ.get("PCLINK_HOST_MANAGED") != "1":
+        return False
+    expected_secret = os.environ.get("PCLINK_INTERNAL_SECRET", "")
+    provided_secret = conn.headers.get("x-internal-gateway-secret", "")
+    return (
+        bool(expected_secret)
+        and hmac.compare_digest(provided_secret, expected_secret)
+        and conn.headers.get("x-internal-verified-admin") == "1"
+    )
+
+
 async def verify_web_session(request: Request) -> bool:
     """Verifies active web admin session or internal CLI access."""
-    import hmac
-    import os
-
-    if os.environ.get("PCLINK_HOST_MANAGED") == "1":
-        expected_secret = os.environ.get("PCLINK_INTERNAL_SECRET", "")
-        provided_secret = request.headers.get("x-internal-gateway-secret", "")
-        if (
-            expected_secret
-            and hmac.compare_digest(provided_secret, expected_secret)
-            and request.headers.get("x-internal-verified-admin") == "1"
-        ):
-            return True
+    if is_gateway_verified_admin(request):
+        return True
 
     is_wan_relay = "cf-ray" in request.headers or "cf-connecting-ip" in request.headers
 

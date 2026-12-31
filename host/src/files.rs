@@ -47,6 +47,18 @@ pub struct PastePayload {
     conflict_resolution: String,
 }
 
+#[derive(Deserialize, Clone)]
+pub struct BatchRenameItem {
+    pub path: String,
+    pub new_name: Option<String>,
+    pub target_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct BatchRenamePayload {
+    pub items: Vec<BatchRenameItem>,
+}
+
 fn default_conflict() -> String {
     "skip".to_string()
 }
@@ -62,7 +74,7 @@ pub async fn native_heartbeat() -> impl IntoResponse {
 pub async fn native_browse(req: Request) -> Response {
     let path = query_param(req.uri().query().unwrap_or(""), "path").unwrap_or_default();
     if path.is_empty() || path == ROOT_IDENTIFIER {
-        let items: Vec<_> = system_roots()
+        let mut items: Vec<_> = system_roots()
             .into_iter()
             .map(|root| {
                 let value = root.to_string_lossy().to_string();
@@ -71,12 +83,26 @@ pub async fn native_browse(req: Request) -> Response {
                     "path": value,
                     "is_dir": true,
                     "size": 0,
-                    "modified_at": 0,
+                    "modified_at": 0.0_f64,
                     "item_type": "drive",
                     "duration": null
                 })
             })
             .collect();
+        if let Some(home) = dirs::home_dir().filter(|p| p.exists()) {
+            let (size, modified_at) = std::fs::metadata(&home)
+                .map(|m| (m.len(), modified_seconds(&m)))
+                .unwrap_or((0, 0.0));
+            items.push(serde_json::json!({
+                "name": "Home",
+                "path": home.to_string_lossy(),
+                "is_dir": true,
+                "size": size,
+                "modified_at": modified_at,
+                "item_type": "home",
+                "duration": null
+            }));
+        }
         return Json(serde_json::json!({
             "current_path": ROOT_IDENTIFIER,
             "parent_path": null,
@@ -339,6 +365,7 @@ pub async fn native_paste(Json(payload): Json<PastePayload>) -> Response {
             None,
         );
     }
+
     let destination = match validate_user_path(&payload.destination_path, true) {
         Ok(path) => path,
         Err(response) => return response,
@@ -427,6 +454,158 @@ pub async fn native_paste(Json(payload): Json<PastePayload>) -> Response {
     .into_response()
 }
 
+pub async fn native_batch_rename(Json(payload): Json<BatchRenamePayload>) -> Response {
+    if payload.items.is_empty() || payload.items.len() > 10_000 {
+        return error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Invalid items payload",
+            None,
+        );
+    }
+    let mut results = Vec::with_capacity(payload.items.len());
+    let mut retries = Vec::new();
+    let mut success_count = 0;
+    for item in &payload.items {
+        let (status, result) = execute_batch_rename(item, false).await;
+        if status == "conflict" {
+            retries.push(item.clone());
+        } else {
+            if matches!(status, "success" | "duplicate_deleted") {
+                success_count += 1;
+            }
+            results.push(result);
+        }
+    }
+    for item in &retries {
+        let (status, result) = execute_batch_rename(item, true).await;
+        if matches!(status, "success" | "duplicate_deleted") {
+            success_count += 1;
+        }
+        results.push(result);
+    }
+    Json(serde_json::json!({
+        "success_count": success_count,
+        "error_count": payload.items.len() - success_count,
+        "results": results,
+    }))
+    .into_response()
+}
+
+async fn execute_batch_rename(
+    item: &BatchRenameItem,
+    retry: bool,
+) -> (&'static str, serde_json::Value) {
+    let source = match validate_user_path(&item.path, true) {
+        Ok(path) => path,
+        Err(_) => {
+            return (
+                "error",
+                serde_json::json!({"path": item.path, "status": "error", "error": "Path not found"}),
+            )
+        }
+    };
+    let target = if let Some(path) = &item.target_path {
+        match validate_user_path(path, false) {
+            Ok(path) => path,
+            Err(_) => {
+                return (
+                    "error",
+                    serde_json::json!({"path": item.path, "status": "error", "error": "UNSAFE_PATH"}),
+                )
+            }
+        }
+    } else if let Some(name) = &item.new_name {
+        if name.contains('/') || name.contains('\\') || name.contains("..") {
+            return (
+                "error",
+                serde_json::json!({"path": item.path, "status": "error", "error": "UNSAFE_PATH"}),
+            );
+        }
+        match source.parent() {
+            Some(parent) => parent.join(name),
+            None => {
+                return (
+                    "error",
+                    serde_json::json!({"path": item.path, "status": "error", "error": "UNSAFE_PATH"}),
+                )
+            }
+        }
+    } else {
+        return (
+            "error",
+            serde_json::json!({"path": item.path, "status": "error", "error": "MISSING_DESTINATION"}),
+        );
+    };
+    if source == target {
+        return (
+            "success",
+            serde_json::json!({"path": item.path, "status": "success", "new_path": target}),
+        );
+    }
+    if target.exists() {
+        if !retry {
+            return (
+                "conflict",
+                serde_json::json!({"path": item.path, "status": "conflict"}),
+            );
+        }
+        if let (Ok(source_meta), Ok(target_meta)) =
+            (std::fs::metadata(&source), std::fs::metadata(&target))
+        {
+            if source_meta.is_file()
+                && target_meta.is_file()
+                && source_meta.len() == target_meta.len()
+            {
+                let source_copy = source.clone();
+                let target_copy = target.clone();
+                let same = tokio::task::spawn_blocking(move || {
+                    md5_file(&source_copy)
+                        .zip(md5_file(&target_copy))
+                        .is_some_and(|(a, b)| a == b)
+                })
+                .await
+                .unwrap_or(false);
+                if same && tokio::fs::remove_file(&source).await.is_ok() {
+                    return (
+                        "duplicate_deleted",
+                        serde_json::json!({"path": item.path, "status": "duplicate_deleted", "new_path": target}),
+                    );
+                }
+            }
+        }
+        return (
+            "error",
+            serde_json::json!({"path": item.path, "status": "error", "error": "TARGET_EXISTS"}),
+        );
+    }
+    match tokio::fs::rename(&source, &target).await {
+        Ok(()) => (
+            "success",
+            serde_json::json!({"path": item.path, "status": "success", "new_path": target}),
+        ),
+        Err(error) => (
+            "error",
+            serde_json::json!({"path": item.path, "status": "error", "error": error.to_string()}),
+        ),
+    }
+}
+
+fn md5_file(path: &Path) -> Option<[u8; 16]> {
+    use md5::{Digest, Md5};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = Md5::new();
+    let mut buffer = [0u8; 131_072];
+    loop {
+        let read = file.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Some(hasher.finalize().into())
+}
+
 fn scan_directory(directory: &Path) -> Result<serde_json::Value, Response> {
     let entries = std::fs::read_dir(directory).map_err(|error| {
         error_response(
@@ -464,7 +643,9 @@ fn scan_directory(directory: &Path) -> Result<serde_json::Value, Response> {
             })
     });
     let roots: HashSet<PathBuf> = system_roots().into_iter().collect();
-    let parent = if roots.contains(directory) {
+    let home = dirs::home_dir().and_then(|h| std::fs::canonicalize(h).ok());
+    let is_home = home.as_ref().is_some_and(|h| h == directory);
+    let parent = if roots.contains(directory) || is_home {
         Some(ROOT_IDENTIFIER.to_string())
     } else {
         directory
@@ -478,7 +659,10 @@ fn scan_directory(directory: &Path) -> Result<serde_json::Value, Response> {
     }))
 }
 
-fn validate_user_path(raw_path: &str, check_existence: bool) -> Result<PathBuf, Response> {
+pub(crate) fn validate_user_path(
+    raw_path: &str,
+    check_existence: bool,
+) -> Result<PathBuf, Response> {
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
     let expanded = if let Some(rest) = raw_path.strip_prefix("~/") {
         home.join(rest)
@@ -523,7 +707,7 @@ fn validate_user_path(raw_path: &str, check_existence: bool) -> Result<PathBuf, 
     Ok(resolved)
 }
 
-fn validate_filename(name: &str) -> Result<String, &'static str> {
+pub(crate) fn validate_filename(name: &str) -> Result<String, &'static str> {
     let name = name.trim();
     if name.is_empty()
         || name == "."
@@ -553,7 +737,25 @@ fn copy_recursive(source: &Path, target: &Path) -> Result<(), String> {
     }
 }
 
-fn unique_path(path: &Path) -> PathBuf {
+pub(crate) async fn move_path(source: &Path, target: &Path) -> Result<(), String> {
+    if tokio::fs::rename(source, target).await.is_ok() {
+        return Ok(());
+    }
+    let source = source.to_path_buf();
+    let target = target.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        copy_recursive(&source, &target)?;
+        if source.is_dir() {
+            std::fs::remove_dir_all(&source).map_err(|error| error.to_string())
+        } else {
+            std::fs::remove_file(&source).map_err(|error| error.to_string())
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+pub(crate) fn unique_path(path: &Path) -> PathBuf {
     let parent = path.parent().unwrap_or_else(|| Path::new(""));
     let stem = path
         .file_stem()
@@ -650,7 +852,7 @@ fn modified_seconds(metadata: &std::fs::Metadata) -> f64 {
         .unwrap_or(0.0)
 }
 
-fn parse_byte_range(value: &str, file_size: u64) -> Option<(u64, u64)> {
+pub(crate) fn parse_byte_range(value: &str, file_size: u64) -> Option<(u64, u64)> {
     let spec = value.strip_prefix("bytes=")?.split(',').next()?.trim();
     let (start_text, end_text) = spec.split_once('-')?;
     if start_text.is_empty() {
@@ -673,7 +875,7 @@ fn parse_byte_range(value: &str, file_size: u64) -> Option<(u64, u64)> {
     (end >= start).then_some((start, end))
 }
 
-fn encode_rfc5987(input: &str) -> String {
+pub(crate) fn encode_rfc5987(input: &str) -> String {
     let mut output = String::with_capacity(input.len());
     for byte in input.as_bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {

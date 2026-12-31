@@ -3,13 +3,15 @@ mod e2ee;
 mod files;
 mod proxy;
 mod security;
+mod shares;
 mod state;
 mod stores;
 mod supervisor;
+mod transfers;
 mod web_auth;
 
 use axum::{
-    routing::{get, patch, post},
+    routing::{delete, get, patch, post},
     Router,
 };
 use axum_server::tls_rustls::RustlsConfig;
@@ -41,6 +43,7 @@ async fn main() {
     // Spawn Python supervisor in background
     let sup_state = state.clone();
     let sup_task = tokio::spawn(supervisor::run_supervisor(sup_state));
+    transfers::TransferStore::spawn_stale_cleanup(state.clone());
 
     // Wait briefly for existing cert/key files on first boot
     for _ in 0..30 {
@@ -69,6 +72,48 @@ async fn main() {
         .route("/files/rename", patch(files::native_rename))
         .route("/files/delete", post(files::native_delete))
         .route("/files/paste", post(files::native_paste))
+        .route("/files/batch-rename", post(files::native_batch_rename))
+        .route("/files/share", post(shares::create_share_link))
+        .route("/files/shares", get(shares::list_shares))
+        .route("/files/shares/:share_token", delete(shares::revoke_share))
+        .route("/files/upload/config", get(transfers::get_upload_config))
+        .route("/files/upload/initiate", post(transfers::initiate_upload))
+        .route(
+            "/files/upload/status/:upload_id",
+            get(transfers::get_upload_status),
+        )
+        .route(
+            "/files/upload/chunk/:upload_id",
+            post(transfers::upload_chunk),
+        )
+        .route(
+            "/files/upload/complete/:upload_id",
+            post(transfers::complete_upload),
+        )
+        .route(
+            "/files/upload/cancel/:upload_id",
+            delete(transfers::cancel_upload),
+        )
+        .route(
+            "/files/download/config",
+            get(transfers::get_download_config),
+        )
+        .route(
+            "/files/download/initiate",
+            post(transfers::initiate_download),
+        )
+        .route(
+            "/files/download/status/:download_id",
+            get(transfers::get_download_status),
+        )
+        .route(
+            "/files/download/chunk/:download_id",
+            get(transfers::download_chunk),
+        )
+        .route(
+            "/files/download/cancel/:download_id",
+            delete(transfers::cancel_download),
+        )
         .fallback(proxy::proxy_handler)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
