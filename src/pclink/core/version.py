@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 AZHAR ZOUHIR / BYTEDz
 
-__version__ = "5.2.1"
+__version__ = "5.2.2"
 __app_name__ = "PCLink"
 
 
