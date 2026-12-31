@@ -103,6 +103,75 @@ async def heartbeat():
     return {"status": "alive", "timestamp": time.time()}
 
 
+@core_router.get("/_internal/authorize-download")
+async def internal_authorize_download(
+    request: Request,
+    path: str = Query(...),
+    token: Optional[str] = Query(None),
+):
+    """Internal authorization & path validation helper for pclink-host native downloads."""
+    import os
+
+    if os.environ.get("PCLINK_HOST_MANAGED") != "1":
+        raise HTTPException(status_code=403, detail="FORBIDDEN")
+
+    expected_secret = os.environ.get("PCLINK_INTERNAL_SECRET", "")
+    provided_secret = request.headers.get("x-internal-gateway-secret", "")
+    if not expected_secret or not hmac.compare_digest(provided_secret, expected_secret):
+        raise HTTPException(status_code=403, detail="FORBIDDEN")
+
+    global_services = config_manager.get("services", {})
+    if not global_services.get("files_read", True):
+        raise HTTPException(
+            status_code=403,
+            detail="The 'files_read' service is currently disabled globally.",
+        )
+
+    from ...core.device_manager import device_manager
+    from ...core.share_manager import share_manager
+    from ...services.file_service import file_service
+    from .dependencies import extract_token, verify_web_session
+
+    is_wan = request.headers.get("x-pclink-wan-relay") == "1"
+    extracted_token = extract_token(request, token=token)
+    is_valid_share = bool(
+        extracted_token
+        and path
+        and share_manager.validate_share_token(extracted_token, path)
+    )
+
+    if not is_valid_share:
+        if is_wan:
+            raise HTTPException(status_code=403, detail="E2EE_REQUIRED_OVER_WAN")
+
+        is_admin = False
+        try:
+            if await verify_web_session(request):
+                is_admin = True
+        except HTTPException:
+            pass
+
+        if not is_admin:
+            if not extracted_token:
+                raise HTTPException(status_code=403, detail="AUTHENTICATION_REQUIRED")
+            device = device_manager.get_device_by_api_key(extracted_token)
+            if not (device and device.is_approved):
+                raise HTTPException(status_code=403, detail="DEVICE_REVOKED")
+            if "files_read" not in device.permissions:
+                raise HTTPException(status_code=403, detail="PERMISSION_DENIED")
+
+    resolved = file_service.validate_path(path)
+    if not resolved.is_file():
+        raise ValueError(_("Requested path is not a file"))
+
+    return {
+        "allowed": True,
+        "resolved_path": str(resolved),
+        "name": resolved.name,
+        "size": resolved.stat().st_size,
+    }
+
+
 @core_router.get("/qr-payload", response_model=QrPayload)
 async def get_qr_payload(request: Request):
     fingerprint = get_cert_fingerprint(constants.CERT_FILE)

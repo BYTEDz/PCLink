@@ -18,7 +18,10 @@ pub async fn run_supervisor(state: Arc<AppState>) {
         let mut child = match spawn_python(&state) {
             Ok(c) => c,
             Err(e) => {
-                let msg = format!("Failed to spawn Python ({}): {}", state.config.python_bin, e);
+                let msg = format!(
+                    "Failed to spawn Python ({}): {}",
+                    state.config.python_bin, e
+                );
                 error!("{msg}");
                 {
                     let mut h = state.health.write().await;
@@ -163,7 +166,10 @@ fn spawn_python(state: &AppState) -> std::io::Result<Child> {
         .current_dir(&state.config.work_dir)
         .env("PYTHONPATH", python_path)
         .env("PCLINK_HOST_MANAGED", "1")
-        .env("PCLINK_INTERNAL_PORT", state.config.internal_port.to_string())
+        .env(
+            "PCLINK_INTERNAL_PORT",
+            state.config.internal_port.to_string(),
+        )
         .env("PCLINK_PUBLIC_PORT", state.config.public_port.to_string())
         .env("PCLINK_INTERNAL_SECRET", &state.config.internal_secret)
         .env("PYTHONUNBUFFERED", "1")

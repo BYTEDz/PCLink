@@ -82,7 +82,7 @@ pub async fn proxy_handler(
     proxy_http(state, req, peer).await
 }
 
-async fn proxy_http(state: Arc<AppState>, req: Request, peer: SocketAddr) -> Response {
+pub async fn proxy_http(state: Arc<AppState>, req: Request, peer: SocketAddr) -> Response {
     let (parts, body) = req.into_parts();
     let path_and_query = parts
         .uri

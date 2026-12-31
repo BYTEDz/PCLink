@@ -1,4 +1,5 @@
 mod config;
+mod files;
 mod proxy;
 mod state;
 mod supervisor;
@@ -48,6 +49,8 @@ async fn main() {
     let app = Router::new()
         .route("/_host/health", get(proxy::host_health))
         .route("/_host/restart", post(proxy::host_restart))
+        .route("/heartbeat", get(files::native_heartbeat))
+        .route("/files/download", get(files::native_download))
         .fallback(proxy::proxy_handler)
         .with_state(state.clone());
 
