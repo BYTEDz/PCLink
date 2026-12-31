@@ -697,19 +697,33 @@ class ServerController:
         if sys.stderr is None:
             sys.stderr = DummyTty()
 
+        host_managed = os.environ.get("PCLINK_HOST_MANAGED") == "1"
+        bind_host = "127.0.0.1" if host_managed else "0.0.0.0"
+        bind_port = (
+            int(os.environ.get("PCLINK_INTERNAL_PORT", "38180"))
+            if host_managed
+            else self.get_port()
+        )
+
         try:
             app = create_api_app(self, connected_devices)
             app.state.host_port = self.get_port()
 
-            config = uvicorn.Config(
-                app=app,
-                host="0.0.0.0",
-                port=self.get_port(),
-                log_level="warning",
-                ssl_keyfile=str(constants.KEY_FILE),
-                ssl_certfile=str(constants.CERT_FILE),
-                loop="asyncio",
-            )
+            uvicorn_kwargs = {
+                "app": app,
+                "host": bind_host,
+                "port": bind_port,
+                "log_level": "warning",
+                "loop": "asyncio",
+            }
+            if host_managed:
+                uvicorn_kwargs["proxy_headers"] = True
+                uvicorn_kwargs["forwarded_allow_ips"] = "127.0.0.1"
+            else:
+                uvicorn_kwargs["ssl_keyfile"] = str(constants.KEY_FILE)
+                uvicorn_kwargs["ssl_certfile"] = str(constants.CERT_FILE)
+
+            config = uvicorn.Config(**uvicorn_kwargs)
             self.main_api_server = uvicorn.Server(config)
             self.main_server_crashed = False
             self.main_server_error = None
@@ -729,8 +743,9 @@ class ServerController:
             if self.tray_manager:
                 self.tray_manager.notify_server_crashed(str(e))
 
-            # Spin up emergency recovery web server on port 38080
-            self._run_emergency_rescue_server(str(e), tb)
+            # When managed by pclink-host, Rust owns the public port and renders recovery UI
+            if not host_managed:
+                self._run_emergency_rescue_server(str(e), tb)
 
     def _run_emergency_rescue_server(self, error_str: str, tb_str: str):
         """Spins up a lightweight emergency recovery portal on port 38080 with port collision protection."""
