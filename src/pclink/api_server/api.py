@@ -251,7 +251,10 @@ def create_api_app(controller_instance, connected_devices: Dict) -> FastAPI:
         return RedirectResponse(url="/ui/")
 
     # Modularized Routers
-    from .routers.auth import router as auth_router
+    from .routers.auth import (
+        router as auth_router,
+        session_router as auth_session_router,
+    )
     from .routers.devices import router as devices_router, get_connected_devices
     from .routers.pairing import (
         mgmt_router as pairing_mgmt,
@@ -262,6 +265,8 @@ def create_api_app(controller_instance, connected_devices: Dict) -> FastAPI:
     from .routers.websocket_routes import router as ws_router
 
     app.include_router(auth_router)
+    if not host_managed:
+        app.include_router(auth_session_router)
     app.include_router(server_core)
     app.include_router(server_mgmt)
 
@@ -310,9 +315,12 @@ def create_api_app(controller_instance, connected_devices: Dict) -> FastAPI:
             tags=["Downloads"],
             dependencies=MOBILE_API,
         )
-    app.include_router(
-        file_browser_router, prefix="/files", tags=["Files"], dependencies=MOBILE_API
-    )
+        app.include_router(
+            file_browser_router,
+            prefix="/files",
+            tags=["Files"],
+            dependencies=MOBILE_API,
+        )
     app.include_router(
         phone_file_router,
         prefix="/phone/files",

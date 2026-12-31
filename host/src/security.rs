@@ -286,7 +286,13 @@ pub async fn security_middleware(
     }
 
     let response = next.run(req).await;
-    let is_streaming_download = path == "/files/download"
+    let is_sse = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("text/event-stream"));
+    let is_streaming_download = is_sse
+        || path == "/files/download"
         || path.starts_with("/files/download/chunk/")
         || path.starts_with("/files/stream");
     if let Some(aes_key) = e2ee_aes_key {

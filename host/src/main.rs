@@ -1,5 +1,6 @@
 mod config;
 mod e2ee;
+mod file_extras;
 mod files;
 mod proxy;
 mod security;
@@ -68,6 +69,11 @@ async fn main() {
         .route("/files/browse", get(files::native_browse))
         .route("/files/download", get(files::native_download))
         .route("/files/stream", get(files::native_stream))
+        .route("/files/thumbnail", get(file_extras::native_thumbnail))
+        .route("/files/media-info", get(file_extras::native_media_info))
+        .route("/files/compress", post(file_extras::native_compress))
+        .route("/files/extract", post(file_extras::native_extract))
+        .route("/files/open", post(file_extras::native_open))
         .route("/files/create-folder", post(files::native_create_folder))
         .route("/files/rename", patch(files::native_rename))
         .route("/files/delete", post(files::native_delete))

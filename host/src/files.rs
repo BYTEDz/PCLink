@@ -1,9 +1,8 @@
-use crate::proxy::proxy_http;
 use crate::security::{error_response, extract_token, query_param};
 use crate::state::AppState;
 use axum::{
     body::Body,
-    extract::{ConnectInfo, Request, State},
+    extract::{Request, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -11,7 +10,6 @@ use axum::{
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::io::SeekFrom;
-use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -300,13 +298,8 @@ pub async fn native_rename(Json(payload): Json<RenamePayload>) -> Response {
     }
 }
 
-pub async fn native_delete(
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    State(state): State<Arc<AppState>>,
-    req: Request,
-) -> Response {
-    let (parts, body) = req.into_parts();
-    let bytes = match axum::body::to_bytes(body, 4 * 1024 * 1024).await {
+pub async fn native_delete(req: Request) -> Response {
+    let bytes = match axum::body::to_bytes(req.into_body(), 4 * 1024 * 1024).await {
         Ok(bytes) => bytes,
         Err(_) => return error_response(StatusCode::BAD_REQUEST, "Invalid request body", None),
     };
@@ -320,15 +313,12 @@ pub async fn native_delete(
             )
         }
     };
-    if payload.use_trash {
-        return proxy_http(state, Request::from_parts(parts, Body::from(bytes)), peer).await;
-    }
+    let use_trash = payload.use_trash;
     let mut succeeded = Vec::new();
     let mut failed = Vec::new();
     for path in payload.paths {
-        let result = match validate_user_path(&path, true) {
-            Ok(resolved) if resolved.is_dir() => tokio::fs::remove_dir_all(resolved).await,
-            Ok(resolved) => tokio::fs::remove_file(resolved).await,
+        let resolved = match validate_user_path(&path, true) {
+            Ok(resolved) => resolved,
             Err(_) => {
                 failed.push(serde_json::json!({
                     "path": path,
@@ -338,12 +328,26 @@ pub async fn native_delete(
                 continue;
             }
         };
+        let result: Result<(), String> = if use_trash {
+            tokio::task::spawn_blocking(move || trash::delete(&resolved))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|res| res.map_err(|e| e.to_string()))
+        } else if resolved.is_dir() {
+            tokio::fs::remove_dir_all(resolved)
+                .await
+                .map_err(|e| e.to_string())
+        } else {
+            tokio::fs::remove_file(resolved)
+                .await
+                .map_err(|e| e.to_string())
+        };
         match result {
             Ok(()) => succeeded.push(serde_json::json!({"path": path, "success": true})),
-            Err(error) => failed.push(serde_json::json!({
+            Err(reason) => failed.push(serde_json::json!({
                 "path": path,
                 "success": false,
-                "reason": error.to_string()
+                "reason": reason
             })),
         }
     }
@@ -843,7 +847,7 @@ fn guess_mime(name: &str) -> &'static str {
     }
 }
 
-fn modified_seconds(metadata: &std::fs::Metadata) -> f64 {
+pub(crate) fn modified_seconds(metadata: &std::fs::Metadata) -> f64 {
     metadata
         .modified()
         .ok()

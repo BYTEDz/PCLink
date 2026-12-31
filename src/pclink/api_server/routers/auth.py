@@ -12,6 +12,7 @@ from .dependencies import WEB_AUTH
 log = logging.getLogger(__name__)
 _ = gettext.gettext
 router = APIRouter(prefix="/auth", tags=["auth"])
+session_router = APIRouter(prefix="/auth", tags=["auth"])
 
 
 class SetupPasswordPayload(BaseModel):
@@ -27,12 +28,12 @@ class ChangePasswordPayload(BaseModel):
     new_password: str
 
 
-@router.get("/status")
+@session_router.get("/status")
 async def auth_status():
     return web_auth_manager.get_session_info()
 
 
-@router.get("/check")
+@session_router.get("/check")
 async def check_session(request: Request):
     session_token = request.cookies.get("pclink_session")
     client_ip = request.client.host if request.client else None
@@ -63,7 +64,7 @@ async def setup_password(payload: SetupPasswordPayload, request: Request):
     return {"status": "success", "message": "Password setup completed"}
 
 
-@router.post("/login")
+@session_router.post("/login")
 async def login(payload: LoginPayload, request: Request):
     """Create authenticated session."""
     session_token = web_auth_manager.create_session(payload.password)
@@ -90,7 +91,7 @@ async def login(payload: LoginPayload, request: Request):
     return response
 
 
-@router.post("/logout")
+@session_router.post("/logout")
 async def logout(request: Request):
     session_token = request.cookies.get("pclink_session")
     if session_token:
@@ -101,7 +102,7 @@ async def logout(request: Request):
     return response
 
 
-@router.post("/change-password", dependencies=[WEB_AUTH])
+@session_router.post("/change-password", dependencies=[WEB_AUTH])
 async def change_password(payload: ChangePasswordPayload):
     """Update server password."""
     if len(payload.new_password) < 8:
