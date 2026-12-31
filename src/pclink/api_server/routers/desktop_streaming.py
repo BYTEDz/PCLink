@@ -13,8 +13,14 @@ from fastapi import (
     WebSocketDisconnect,
 )
 
+from ...core.config import config_manager
 from ...services.desktop_streaming_service import desktop_streaming_service
-from .dependencies import extract_token, verify_api_key, verify_web_session
+from .dependencies import (
+    extract_token,
+    get_device_manager,
+    verify_api_key,
+    verify_web_session,
+)
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/desktop-streaming", tags=["desktop_streaming"])
@@ -101,8 +107,52 @@ def _process_keyboard_input(data: dict) -> bool:
     return False
 
 
+def _is_mouse_input(data: dict) -> bool:
+    msg_type = data.get("type")
+    action = data.get("action")
+    return bool(action or msg_type in ("MOUSE_INPUT", "mouse_control"))
+
+
+def _is_keyboard_input(data: dict) -> bool:
+    msg_type = data.get("type")
+    return (
+        msg_type in ("KEYBOARD_INPUT", "keyboard_control")
+        or "key" in data
+        or "scan_code" in data
+        or "text" in data
+    )
+
+
+def _is_input_event(data: dict) -> bool:
+    return _is_mouse_input(data) or _is_keyboard_input(data)
+
+
 def _process_input_event(data: dict) -> bool:
     return _process_mouse_input(data) or _process_keyboard_input(data)
+
+
+async def _enforce_input_permission(request: Request) -> None:
+    """Require global input service and device input permission for HTTP input events."""
+    global_services = config_manager.get("services", {})
+    if not global_services.get("input", True):
+        raise HTTPException(
+            status_code=403,
+            detail="The 'input' service is currently disabled globally.",
+        )
+
+    try:
+        if await verify_web_session(request):
+            return
+    except HTTPException:
+        pass
+
+    token = extract_token(request)
+    if token:
+        device = get_device_manager(request).get_device_by_api_key(token)
+        if device and device.is_approved and "input" in device.permissions:
+            return
+
+    raise HTTPException(status_code=403, detail="PERMISSION_DENIED")
 
 
 async def broadcast_streaming_devices():
@@ -276,11 +326,18 @@ async def reset_portal():
 async def send_engine_input(request: Request):
     try:
         body = await request.json()
-        if _process_input_event(body):
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Invalid payload")
+
+        if _is_input_event(body):
+            await _enforce_input_permission(request)
+            _process_input_event(body)
             return {"success": True}
 
         await desktop_streaming_service.send_command(body)
         return {"success": True}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -288,21 +345,40 @@ async def send_engine_input(request: Request):
 @router.websocket("/ws")
 async def desktop_streaming_websocket(websocket: WebSocket):
     client_ip = websocket.client.host if websocket.client else "127.0.0.1"
+    device_mgr = get_device_manager(websocket)
+    is_admin = False
+    token = None
+    device_id = None
 
     try:
         await verify_web_session(websocket)
+        is_admin = True
         device_name = "Web UI"
     except HTTPException:
         token = extract_token(websocket)
-        if token:
-            from ...core.device_manager import device_manager
-
-            device = device_manager.get_device_by_api_key(token)
-            if not (device and device.is_approved):
-                return await websocket.close(code=4001, reason="AUTH_FAILED")
-            device_name = device.device_name
-        else:
+        if not token:
             return await websocket.close(code=4001, reason="AUTH_FAILED")
+
+        device = device_mgr.get_device_by_api_key(token)
+        if not (device and device.is_approved):
+            return await websocket.close(code=4001, reason="AUTH_FAILED")
+
+        device_id = device.device_id
+        device_name = device.device_name
+
+    # Enforce global service switch and per-device desktop_streaming permission on connect
+    services = config_manager.get("services", {})
+    if not services.get("desktop_streaming", False):
+        log.warning(
+            f"Blocking desktop streaming WebSocket from '{device_name}' ({client_ip}): service globally disabled"
+        )
+        return await websocket.close(code=1008, reason="SERVICE_DISABLED")
+
+    if not is_admin and "desktop_streaming" not in device.permissions:
+        log.warning(
+            f"Blocking desktop streaming WebSocket from '{device_name}' ({device_id}): missing 'desktop_streaming' permission"
+        )
+        return await websocket.close(code=1008, reason="PERMISSION_DENIED")
 
     await websocket.accept()
 
@@ -321,8 +397,49 @@ async def desktop_streaming_websocket(websocket: WebSocket):
     try:
         while True:
             data = await websocket.receive_json()
-            if not _process_input_event(data):
-                await desktop_streaming_service.send_command(data)
+            if not isinstance(data, dict):
+                continue
+
+            services = config_manager.get("services", {})
+            if not services.get("desktop_streaming", False):
+                log.warning(
+                    f"Closing desktop streaming WebSocket for '{device_name}': service globally disabled"
+                )
+                await websocket.close(code=4003, reason="SERVICE_DISABLED")
+                break
+
+            if is_admin:
+                can_input = bool(services.get("input", True))
+            else:
+                current_device = device_mgr.get_device_by_api_key(token)
+                if not (current_device and current_device.is_approved):
+                    log.warning(
+                        f"Closing desktop streaming WebSocket for '{device_name}' ({device_id}): device revoked"
+                    )
+                    await websocket.close(code=4003, reason="DEVICE_REVOKED")
+                    break
+
+                if "desktop_streaming" not in current_device.permissions:
+                    log.warning(
+                        f"Closing desktop streaming WebSocket for '{device_name}' ({device_id}): 'desktop_streaming' permission revoked"
+                    )
+                    await websocket.close(code=4003, reason="PERMISSION_DENIED")
+                    break
+
+                can_input = bool(services.get("input", True)) and (
+                    "input" in current_device.permissions
+                )
+
+            if _is_input_event(data):
+                if can_input:
+                    _process_input_event(data)
+                else:
+                    log.warning(
+                        f"Blocked input event on desktop streaming WebSocket from '{device_name}'"
+                    )
+                continue
+
+            await desktop_streaming_service.send_command(data)
     except WebSocketDisconnect:
         pass
     finally:

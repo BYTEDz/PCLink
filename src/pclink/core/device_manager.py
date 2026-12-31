@@ -416,6 +416,26 @@ class DeviceManager:
             log.info(f"Approved device: {device.device_name}")
             return True
 
+    def rotate_api_key(self, device_id: str) -> Optional[str]:
+        """Generate and persist a new API key for a device, invalidating the old key."""
+        with self._lock:
+            device = self.get_device_by_id(device_id)
+            if not device:
+                return None
+            old_key = device.api_key
+            new_key = str(uuid.uuid4())
+            device.api_key = new_key
+            device.last_seen = datetime.now(timezone.utc)
+            try:
+                self._save_device(device)
+            except Exception:
+                device.api_key = old_key
+                raise
+            if old_key and old_key != new_key:
+                self._cache_by_key.pop(old_key, None)
+            log.info(f"Rotated API key for device: {device.device_name} ({device_id})")
+            return new_key
+
     def revoke_device(self, device_id: str) -> bool:
         with self._lock, self._get_connection() as conn:
             cursor = conn.execute(

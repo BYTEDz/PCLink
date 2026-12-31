@@ -8,7 +8,6 @@ import uuid
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from ..core import constants
-from ..core.config import config_manager
 from ..core.device_manager import device_manager
 from ..core.utils import get_cert_fingerprint
 
@@ -52,35 +51,7 @@ class PairingService:
     ) -> Dict[str, Any]:
         """Handles incoming pairing requests from mobile devices, using explicit decoupled callbacks for notifications."""
 
-        # 1. Hardware ID re-auth check (app reinstall path)
-        if hardware_id:
-            allow_hw_reauth = config_manager.get("allow_hardware_id_reauth", True)
-            if allow_hw_reauth:
-                try:
-                    for existing in device_manager.get_approved_devices():
-                        if existing.hardware_id and existing.hardware_id == hardware_id:
-                            log.info(
-                                f"hardware_id re-auth: device '{existing.device_name}' "
-                                f"matched by hardware_id, issuing existing api_key"
-                            )
-                            existing.device_name = device_name
-                            existing.platform = platform_name or existing.platform
-                            existing.client_version = (
-                                client_version or existing.client_version
-                            )
-                            existing.current_ip = client_ip
-                            device_manager._save_device(existing)
-                            return {
-                                "status": "approved",
-                                "api_key": existing.api_key,
-                                "cert_fingerprint": get_cert_fingerprint(
-                                    constants.CERT_FILE
-                                ),
-                            }
-                except Exception as e:
-                    log.error(f"Hardware ID re-auth check error: {e}", exc_info=True)
-
-        # 2. Resolve device_id: prefer explicit, fall back to hardware_id, then random UUID
+        # 1. Resolve device_id: prefer explicit, fall back to hardware_id, then random UUID
         resolved_device_id = device_id or hardware_id or str(uuid.uuid4())
         pairing_id = str(uuid.uuid4())
 
@@ -128,6 +99,9 @@ class PairingService:
         try:
             await asyncio.wait_for(self.pairing_events[pairing_id].wait(), timeout=30.0)
             if self.pairing_results.get(pairing_id, {}).get("approved"):
+                is_existing = (
+                    device_manager.get_device_by_id(resolved_device_id) is not None
+                )
                 device = device_manager.register_device(
                     device_id=resolved_device_id,
                     device_name=device_name,
@@ -138,11 +112,18 @@ class PairingService:
                     hardware_id=hardware_id or "",
                 )
 
+                api_key = device.api_key
+                if is_existing:
+                    api_key = (
+                        device_manager.rotate_api_key(resolved_device_id)
+                        or device.api_key
+                    )
+
                 device_manager.approve_device(resolved_device_id)
 
                 return {
                     "status": "approved",
-                    "api_key": device.api_key,
+                    "api_key": api_key,
                     "cert_fingerprint": get_cert_fingerprint(constants.CERT_FILE),
                 }
 
