@@ -1,4 +1,6 @@
 use crate::config::HostConfig;
+use crate::e2ee::E2eeCipher;
+use crate::stores::HostStores;
 use reqwest::Client;
 use serde::Serialize;
 use std::sync::Arc;
@@ -19,6 +21,8 @@ pub struct HealthSnapshot {
 pub struct AppState {
     pub config: HostConfig,
     pub http_client: Client,
+    pub stores: HostStores,
+    pub e2ee: E2eeCipher,
     pub started_at: Instant,
     pub health: RwLock<HealthSnapshot>,
     pub restart_notify: Notify,
@@ -33,6 +37,9 @@ impl AppState {
             .build()
             .expect("failed to construct loopback HTTP client");
 
+        let stores = HostStores::new(&config.app_data_dir);
+        let e2ee = E2eeCipher::new();
+
         let health = HealthSnapshot {
             python_healthy: false,
             python_pid: None,
@@ -46,6 +53,8 @@ impl AppState {
         Arc::new(Self {
             config,
             http_client,
+            stores,
+            e2ee,
             started_at: Instant::now(),
             health: RwLock::new(health),
             restart_notify: Notify::new(),

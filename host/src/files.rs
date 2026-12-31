@@ -1,4 +1,4 @@
-use crate::proxy::proxy_http;
+use crate::security::{error_response, extract_token, has_web_session_token, query_param};
 use crate::state::AppState;
 use axum::{
     body::Body,
@@ -10,6 +10,7 @@ use axum::{
 use serde::Deserialize;
 use std::io::SeekFrom;
 use std::net::SocketAddr;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -31,7 +32,6 @@ pub async fn native_heartbeat() -> impl IntoResponse {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0);
-
     Json(serde_json::json!({
         "status": "alive",
         "timestamp": ts,
@@ -43,110 +43,51 @@ pub async fn native_download(
     State(state): State<Arc<AppState>>,
     req: Request,
 ) -> Response {
-    let has_e2ee = req
-        .headers()
-        .get("x-pclink-e2ee")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.eq_ignore_ascii_case("gcm-v1"))
-        .unwrap_or(false);
-
-    if has_e2ee {
-        return proxy_http(state, req, peer).await;
-    }
-
     let query = req.uri().query().unwrap_or("");
-    let auth_url = if query.is_empty() {
-        format!(
-            "{}/_internal/authorize-download",
-            state.config.upstream_http_base()
-        )
+    let raw_path = match query_param(query, "path") {
+        Some(p) if !p.is_empty() => p,
+        _ => return error_response(StatusCode::BAD_REQUEST, "Path cannot be empty", None),
+    };
+
+    let (resolved_path, file_name, file_size) = if has_web_session_token(req.headers()) {
+        match authorize_via_python(&state, req.headers(), query, peer).await {
+            Ok(info) => (PathBuf::from(info.resolved_path), info.name, info.size),
+            Err(resp) => return resp,
+        }
     } else {
-        format!(
-            "{}/_internal/authorize-download?{}",
-            state.config.upstream_http_base(),
-            query
-        )
-    };
-
-    let is_wan =
-        req.headers().contains_key("cf-ray") || req.headers().contains_key("cf-connecting-ip");
-
-    let mut auth_req = state
-        .http_client
-        .get(&auth_url)
-        .header("x-internal-gateway-secret", &state.config.internal_secret)
-        .header("x-forwarded-for", peer.ip().to_string())
-        .header("x-pclink-wan-relay", if is_wan { "1" } else { "0" });
-
-    for name in ["x-api-key", "cookie", "x-session-token"] {
-        if let Some(val) = req.headers().get(name) {
-            auth_req = auth_req.header(name, val);
-        }
-    }
-
-    let auth_resp = match auth_req.send().await {
-        Ok(r) => r,
-        Err(e) => {
-            warn!("Download auth check failed: {e}");
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({
-                    "code": "BACKEND_UNAVAILABLE",
-                    "message": "PCLink Python backend is starting or restarting.",
-                    "retryable": true,
-                })),
-            )
-                .into_response();
-        }
-    };
-
-    let auth_status = auth_resp.status();
-    if !auth_status.is_success() {
-        let content_type = auth_resp
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .cloned()
-            .unwrap_or_else(|| HeaderValue::from_static("application/json"));
-        let err_bytes = auth_resp.bytes().await.unwrap_or_default();
-        return Response::builder()
-            .status(auth_status)
-            .header(header::CONTENT_TYPE, content_type)
-            .body(Body::from(err_bytes))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-    }
-
-    let auth_info: AuthorizeDownloadResp = match auth_resp.bytes().await {
-        Ok(b) => match serde_json::from_slice(&b) {
-            Ok(parsed) => parsed,
-            Err(e) => {
-                warn!("Invalid authorize-download response: {e}");
-                return StatusCode::BAD_GATEWAY.into_response();
+        let token = extract_token(req.headers(), query);
+        let is_share = token
+            .as_deref()
+            .map(|tk| state.stores.validate_share_token(tk, &raw_path))
+            .unwrap_or(false);
+        if !is_share {
+            let authorized_device = token
+                .as_deref()
+                .and_then(|tk| state.stores.get_device_by_api_key(tk))
+                .filter(|d| d.is_approved && d.permissions.contains("files_read"));
+            if authorized_device.is_none() {
+                return error_response(
+                    StatusCode::FORBIDDEN,
+                    "Invalid or missing access token",
+                    None,
+                );
             }
-        },
-        Err(e) => {
-            warn!("Failed reading authorize-download body: {e}");
-            return StatusCode::BAD_GATEWAY.into_response();
+        }
+        match validate_local_file_path(&raw_path) {
+            Ok((p, name, size)) => (p, name, size),
+            Err(resp) => return resp,
         }
     };
 
-    if !auth_info.allowed {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-
-    let mut file = match tokio::fs::File::open(&auth_info.resolved_path).await {
+    let mut file = match tokio::fs::File::open(&resolved_path).await {
         Ok(f) => f,
         Err(e) => {
-            warn!("Failed opening {}: {e}", auth_info.resolved_path);
-            return StatusCode::NOT_FOUND.into_response();
+            warn!("Failed opening {}: {e}", resolved_path.display());
+            return error_response(StatusCode::NOT_FOUND, "File or directory not found", None);
         }
     };
-
-    let file_size = match file.metadata().await {
-        Ok(m) => m.len(),
-        Err(_) => auth_info.size,
-    };
-
-    let quoted_name = encode_rfc5987(&auth_info.name);
+    let file_size = file.metadata().await.map(|m| m.len()).unwrap_or(file_size);
+    let quoted_name = encode_rfc5987(&file_name);
     let disposition = format!("attachment; filename*=UTF-8''{quoted_name}");
     let range_header = req
         .headers()
@@ -164,18 +105,15 @@ pub async fn native_download(
                     .unwrap_or_else(|_| StatusCode::RANGE_NOT_SATISFIABLE.into_response());
             }
         };
-
         if file.seek(SeekFrom::Start(start)).await.is_err() {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
-
         let chunk_len = (end - start) + 1;
         let stream = ReaderStream::with_capacity(file.take(chunk_len), DOWNLOAD_CHUNK_BYTES);
         debug!(
             "Native Rust 206 stream: {} ({start}-{end}/{file_size})",
-            auth_info.name
+            file_name
         );
-
         return Response::builder()
             .status(StatusCode::PARTIAL_CONTENT)
             .header(header::ACCEPT_RANGES, "bytes")
@@ -191,11 +129,7 @@ pub async fn native_download(
     }
 
     let stream = ReaderStream::with_capacity(file, DOWNLOAD_CHUNK_BYTES);
-    debug!(
-        "Native Rust 200 stream: {} ({file_size} bytes)",
-        auth_info.name
-    );
-
+    debug!("Native Rust 200 stream: {} ({file_size} bytes)", file_name);
     Response::builder()
         .status(StatusCode::OK)
         .header(header::ACCEPT_RANGES, "bytes")
@@ -209,7 +143,6 @@ pub async fn native_download(
 fn parse_byte_range(header_val: &str, file_size: u64) -> Option<(u64, u64)> {
     let spec = header_val.strip_prefix("bytes=")?.split(',').next()?.trim();
     let (start_s, end_s) = spec.split_once('-')?;
-
     if start_s.is_empty() {
         let suffix_len: u64 = end_s.parse().ok()?;
         if suffix_len == 0 {
@@ -218,12 +151,10 @@ fn parse_byte_range(header_val: &str, file_size: u64) -> Option<(u64, u64)> {
         let start = file_size.saturating_sub(suffix_len);
         return Some((start, file_size - 1));
     }
-
     let start: u64 = start_s.parse().ok()?;
     if start >= file_size {
         return None;
     }
-
     let end = if end_s.is_empty() {
         file_size - 1
     } else {
@@ -233,8 +164,137 @@ fn parse_byte_range(header_val: &str, file_size: u64) -> Option<(u64, u64)> {
         }
         parsed_end.min(file_size - 1)
     };
-
     Some((start, end))
+}
+
+async fn authorize_via_python(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    query: &str,
+    peer: SocketAddr,
+) -> Result<AuthorizeDownloadResp, Response> {
+    let auth_url = if query.is_empty() {
+        format!(
+            "{}/_internal/authorize-download",
+            state.config.upstream_http_base()
+        )
+    } else {
+        format!(
+            "{}/_internal/authorize-download?{}",
+            state.config.upstream_http_base(),
+            query
+        )
+    };
+    let is_wan = headers.contains_key("cf-ray") || headers.contains_key("cf-connecting-ip");
+    let mut auth_req = state
+        .http_client
+        .get(&auth_url)
+        .header("x-internal-gateway-secret", &state.config.internal_secret)
+        .header("x-forwarded-for", peer.ip().to_string())
+        .header("x-pclink-wan-relay", if is_wan { "1" } else { "0" });
+    for name in ["x-api-key", "cookie", "x-session-token"] {
+        if let Some(val) = headers.get(name) {
+            auth_req = auth_req.header(name, val);
+        }
+    }
+    let auth_resp = auth_req.send().await.map_err(|e| {
+        warn!("Download auth check failed: {e}");
+        error_response(
+            StatusCode::BAD_GATEWAY,
+            "PCLink Python backend is starting or restarting.",
+            None,
+        )
+    })?;
+    let status = auth_resp.status();
+    if !status.is_success() {
+        let content_type = auth_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .cloned()
+            .unwrap_or_else(|| HeaderValue::from_static("application/json"));
+        let err_bytes = auth_resp.bytes().await.unwrap_or_default();
+        return Err(Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(err_bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()));
+    }
+    let parsed: AuthorizeDownloadResp = auth_resp
+        .bytes()
+        .await
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .ok_or_else(|| StatusCode::BAD_GATEWAY.into_response())?;
+    if !parsed.allowed {
+        return Err(StatusCode::FORBIDDEN.into_response());
+    }
+    Ok(parsed)
+}
+
+fn validate_local_file_path(raw_path: &str) -> Result<(PathBuf, String, u64), Response> {
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+    let expanded = if let Some(rest) = raw_path.strip_prefix("~/") {
+        home.join(rest)
+    } else if raw_path == "~" {
+        home.clone()
+    } else {
+        PathBuf::from(raw_path)
+    };
+    if expanded
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(error_response(
+            StatusCode::FORBIDDEN,
+            "Relative pathing ('..') is rejected",
+            None,
+        ));
+    }
+    let candidate = if expanded.is_absolute() {
+        expanded
+    } else {
+        home.join(expanded)
+    };
+    let resolved = std::fs::canonicalize(&candidate).map_err(|_| {
+        error_response(
+            StatusCode::NOT_FOUND,
+            &format!("Path not found: {raw_path}"),
+            None,
+        )
+    })?;
+    if !resolved.starts_with(&home) && !is_under_system_root(&resolved) {
+        return Err(error_response(
+            StatusCode::FORBIDDEN,
+            &format!("Access to path denied: {raw_path}"),
+            None,
+        ));
+    }
+    let meta = std::fs::metadata(&resolved)
+        .map_err(|_| error_response(StatusCode::NOT_FOUND, "File or directory not found", None))?;
+    if !meta.is_file() {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "Requested path is not a file",
+            None,
+        ));
+    }
+    let name = resolved
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("download")
+        .to_string();
+    Ok((resolved, name, meta.len()))
+}
+
+fn is_under_system_root(path: &Path) -> bool {
+    #[cfg(not(target_os = "windows"))]
+    {
+        path.starts_with("/")
+    }
+    #[cfg(target_os = "windows")]
+    {
+        path.components().next().is_some()
+    }
 }
 
 fn encode_rfc5987(input: &str) -> String {

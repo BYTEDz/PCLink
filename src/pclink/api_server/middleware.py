@@ -128,6 +128,15 @@ async def e2ee_payload_middleware(request: Request, call_next):
     Transparently decrypts incoming request payloads and encrypts outgoing responses
     when X-PCLink-E2EE: gcm-v1 is present. Enforces zero-trust on Cloudflare WAN tunnels.
     """
+    import hmac
+    import os
+
+    if os.environ.get("PCLINK_HOST_MANAGED") == "1":
+        expected_secret = os.environ.get("PCLINK_INTERNAL_SECRET", "")
+        provided_secret = request.headers.get("x-internal-gateway-secret", "")
+        if expected_secret and hmac.compare_digest(provided_secret, expected_secret):
+            return await call_next(request)
+
     path = request.url.path
     is_wan_relay = "cf-ray" in request.headers or "cf-connecting-ip" in request.headers
     has_e2ee = (

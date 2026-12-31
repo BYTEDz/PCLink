@@ -1,7 +1,10 @@
 mod config;
+mod e2ee;
 mod files;
 mod proxy;
+mod security;
 mod state;
+mod stores;
 mod supervisor;
 
 use axum::{
@@ -52,6 +55,10 @@ async fn main() {
         .route("/heartbeat", get(files::native_heartbeat))
         .route("/files/download", get(files::native_download))
         .fallback(proxy::proxy_handler)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            security::security_middleware,
+        ))
         .with_state(state.clone());
 
     let addr = SocketAddr::from(([0, 0, 0, 0], cfg.public_port));
