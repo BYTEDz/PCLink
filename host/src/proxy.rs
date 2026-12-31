@@ -186,6 +186,7 @@ async fn proxy_websocket(
             "cookie"
                 | "x-api-key"
                 | "x-session-token"
+                | "x-internal-verified-admin"
                 | "authorization"
                 | "origin"
                 | "user-agent"

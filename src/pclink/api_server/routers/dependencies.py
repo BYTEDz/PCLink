@@ -72,6 +72,19 @@ def extract_token(
 
 async def verify_web_session(request: Request) -> bool:
     """Verifies active web admin session or internal CLI access."""
+    import hmac
+    import os
+
+    if os.environ.get("PCLINK_HOST_MANAGED") == "1":
+        expected_secret = os.environ.get("PCLINK_INTERNAL_SECRET", "")
+        provided_secret = request.headers.get("x-internal-gateway-secret", "")
+        if (
+            expected_secret
+            and hmac.compare_digest(provided_secret, expected_secret)
+            and request.headers.get("x-internal-verified-admin") == "1"
+        ):
+            return True
+
     is_wan_relay = "cf-ray" in request.headers or "cf-connecting-ip" in request.headers
 
     # 1. Check for Internal/CLI authentication (strictly localhost without WAN proxy headers)

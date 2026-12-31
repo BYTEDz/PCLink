@@ -6,9 +6,10 @@ mod security;
 mod state;
 mod stores;
 mod supervisor;
+mod web_auth;
 
 use axum::{
-    routing::{get, post},
+    routing::{get, patch, post},
     Router,
 };
 use axum_server::tls_rustls::RustlsConfig;
@@ -53,7 +54,21 @@ async fn main() {
         .route("/_host/health", get(proxy::host_health))
         .route("/_host/restart", post(proxy::host_restart))
         .route("/heartbeat", get(files::native_heartbeat))
+        .route("/auth/status", get(web_auth::auth_status))
+        .route("/auth/check", get(web_auth::auth_check))
+        .route("/auth/login", post(web_auth::auth_login))
+        .route("/auth/logout", post(web_auth::auth_logout))
+        .route(
+            "/auth/change-password",
+            post(web_auth::auth_change_password),
+        )
+        .route("/files/browse", get(files::native_browse))
         .route("/files/download", get(files::native_download))
+        .route("/files/stream", get(files::native_stream))
+        .route("/files/create-folder", post(files::native_create_folder))
+        .route("/files/rename", patch(files::native_rename))
+        .route("/files/delete", post(files::native_delete))
+        .route("/files/paste", post(files::native_paste))
         .fallback(proxy::proxy_handler)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),

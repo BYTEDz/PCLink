@@ -300,7 +300,20 @@ async def service_enforcement_middleware(request: Request, call_next):
             "X-Session-Token"
         )
         is_admin = False
-        if session_token:
+        import hmac
+        import os
+
+        if os.environ.get("PCLINK_HOST_MANAGED") == "1":
+            expected_secret = os.environ.get("PCLINK_INTERNAL_SECRET", "")
+            provided_secret = request.headers.get("x-internal-gateway-secret", "")
+            if (
+                expected_secret
+                and hmac.compare_digest(provided_secret, expected_secret)
+                and request.headers.get("x-internal-verified-admin") == "1"
+            ):
+                is_admin = True
+
+        if not is_admin and session_token:
             from ..core.web_auth import web_auth_manager
 
             client_ip = request.client.host if request.client else None

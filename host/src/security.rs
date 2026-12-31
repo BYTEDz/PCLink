@@ -86,11 +86,14 @@ const SERVICE_WHITELIST: &[&str] = &[
 ];
 
 pub async fn security_middleware(
-    ConnectInfo(_peer): ConnectInfo<SocketAddr>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     State(state): State<Arc<AppState>>,
     mut req: Request,
     next: Next,
 ) -> Response {
+    req.headers_mut().remove("x-internal-verified-admin");
+    req.headers_mut().remove("x-internal-gateway-secret");
+
     let path = req.uri().path().to_string();
     let method = req.method().clone();
     let query = req.uri().query().unwrap_or("").to_string();
@@ -133,6 +136,32 @@ pub async fn security_middleware(
     }
 
     let token = extract_token(req.headers(), &query);
+    let peer_ip = peer.ip().to_string();
+    let is_internal_cli = !is_wan_relay
+        && peer.ip().is_loopback()
+        && req
+            .headers()
+            .get("x-internal-auth")
+            .and_then(|v| v.to_str().ok())
+            == Some("true");
+    let is_admin = is_internal_cli
+        || extract_web_session_token(req.headers())
+            .map(|session_token| {
+                state
+                    .web_auth
+                    .validate_session(&session_token, Some(&peer_ip))
+            })
+            .unwrap_or(false);
+    if is_admin {
+        req.headers_mut()
+            .insert("x-internal-verified-admin", HeaderValue::from_static("1"));
+    }
+    req.headers_mut().insert(
+        "x-internal-gateway-secret",
+        HeaderValue::from_str(&state.config.internal_secret)
+            .unwrap_or_else(|_| HeaderValue::from_static("")),
+    );
+
     let mut e2ee_aes_key: Option<[u8; 32]> = None;
     if has_e2ee {
         if let Some(ref tk) = token {
@@ -212,7 +241,7 @@ pub async fn security_middleware(
                 );
             }
 
-            if !has_web_session_token(req.headers()) {
+            if !is_admin {
                 let mut authorized = false;
                 if path.starts_with("/files/download") {
                     if let (Some(req_path), Some(tk)) =
@@ -316,15 +345,17 @@ pub fn extract_token(headers: &HeaderMap, query: &str) -> Option<String> {
     None
 }
 
-pub fn has_web_session_token(headers: &HeaderMap) -> bool {
+pub fn extract_web_session_token(headers: &HeaderMap) -> Option<String> {
+    if let Some(value) = cookie_value(headers, "pclink_session") {
+        if !value.is_empty() {
+            return Some(value);
+        }
+    }
     headers
         .get("x-session-token")
         .and_then(|v| v.to_str().ok())
-        .map(|v| !v.is_empty())
-        .unwrap_or(false)
-        || cookie_value(headers, "pclink_session")
-            .map(|v| !v.is_empty())
-            .unwrap_or(false)
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 pub fn query_param(query: &str, name: &str) -> Option<String> {

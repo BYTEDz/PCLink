@@ -1,6 +1,7 @@
 use crate::config::HostConfig;
 use crate::e2ee::E2eeCipher;
 use crate::stores::HostStores;
+use crate::web_auth::WebAuthStore;
 use reqwest::Client;
 use serde::Serialize;
 use std::sync::Arc;
@@ -23,6 +24,7 @@ pub struct AppState {
     pub http_client: Client,
     pub stores: HostStores,
     pub e2ee: E2eeCipher,
+    pub web_auth: WebAuthStore,
     pub started_at: Instant,
     pub health: RwLock<HealthSnapshot>,
     pub restart_notify: Notify,
@@ -39,6 +41,7 @@ impl AppState {
 
         let stores = HostStores::new(&config.app_data_dir);
         let e2ee = E2eeCipher::new();
+        let web_auth = WebAuthStore::new(&config.app_data_dir);
 
         let health = HealthSnapshot {
             python_healthy: false,
@@ -55,6 +58,7 @@ impl AppState {
             http_client,
             stores,
             e2ee,
+            web_auth,
             started_at: Instant::now(),
             health: RwLock::new(health),
             restart_notify: Notify::new(),
