@@ -4,10 +4,12 @@ use crate::core::device_store::DeviceStore;
 use crate::core::e2ee::E2eeCipher;
 use crate::core::ws_hub::WsHub;
 use crate::features::auth::WebAuthStore;
+use crate::features::media::MediaState;
 use crate::features::pairing::PairingStore;
 use crate::features::shares::ShareStore;
 use crate::features::system::SystemMonitor;
 use crate::features::transfers::TransferStore;
+use crate::features::utils::UtilityState;
 use reqwest::Client;
 use serde::Serialize;
 use std::sync::Arc;
@@ -37,6 +39,8 @@ pub struct AppState {
     pub ws_hub: WsHub,
     pub pairing: PairingStore,
     pub system: SystemMonitor,
+    pub media: MediaState,
+    pub utils: UtilityState,
     pub started_at: Instant,
     pub health: RwLock<HealthSnapshot>,
     pub restart_notify: Notify,
@@ -60,6 +64,8 @@ impl AppState {
         let ws_hub = WsHub::new();
         let pairing = PairingStore::new();
         let system = SystemMonitor::new();
+        let media = MediaState::new();
+        let utils = UtilityState::new();
 
         let health = HealthSnapshot {
             python_healthy: false,
@@ -83,6 +89,8 @@ impl AppState {
             ws_hub,
             pairing,
             system,
+            media,
+            utils,
             started_at: Instant::now(),
             health: RwLock::new(health),
             restart_notify: Notify::new(),

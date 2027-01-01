@@ -85,15 +85,17 @@ def create_api_app(controller_instance, connected_devices: Dict) -> FastAPI:
                 log.error(f"Startup restoration failed: {e}")
 
         # Start WebSocket Broadcast Task
-        from .routers.websocket_routes import broadcast_updates_task
-        from ..services.system_service import system_service
-        from .ws_manager import mobile_manager, ui_manager
         from ..web_ui.router import prewarm_web_cache
 
-        asyncio.create_task(system_service.start_background_collection())
-        asyncio.create_task(
-            broadcast_updates_task(mobile_manager, ui_manager, app.state)
-        )
+        if not host_managed:
+            from .routers.websocket_routes import broadcast_updates_task
+            from ..services.system_service import system_service
+            from .ws_manager import mobile_manager, ui_manager
+
+            asyncio.create_task(system_service.start_background_collection())
+            asyncio.create_task(
+                broadcast_updates_task(mobile_manager, ui_manager, app.state)
+            )
         asyncio.create_task(prewarm_web_cache())
 
         # Reset extension crash counter
@@ -334,20 +336,21 @@ def create_api_app(controller_instance, connected_devices: Dict) -> FastAPI:
         prefix="/phone/dav",
         tags=["Phone WebDAV Mount"],
     )
-    app.include_router(
-        system_router, prefix="/system", tags=["System"], dependencies=MOBILE_API
-    )
-    app.include_router(
-        info_router, prefix="/info", tags=["Info"], dependencies=MOBILE_API
-    )
+    if not host_managed:
+        app.include_router(
+            system_router, prefix="/system", tags=["System"], dependencies=MOBILE_API
+        )
+        app.include_router(
+            info_router, prefix="/info", tags=["Info"], dependencies=MOBILE_API
+        )
+        app.include_router(
+            media_router, prefix="/media", tags=["Media"], dependencies=MOBILE_API
+        )
+        app.include_router(
+            utils_router, prefix="/utils", tags=["Utils"], dependencies=MOBILE_API
+        )
     app.include_router(
         input_router, prefix="/input", tags=["Input"], dependencies=MOBILE_API
-    )
-    app.include_router(
-        media_router, prefix="/media", tags=["Media"], dependencies=MOBILE_API
-    )
-    app.include_router(
-        utils_router, prefix="/utils", tags=["Utils"], dependencies=MOBILE_API
     )
     app.include_router(create_terminal_router(), prefix="/terminal", tags=["Terminal"])
     app.include_router(

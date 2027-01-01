@@ -423,6 +423,77 @@ pub async fn get_wol_info(State(state): State<Arc<AppState>>) -> impl IntoRespon
     Json(state.system.wol_info())
 }
 
+pub fn spawn_telemetry_broadcaster(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        loop {
+            let has_ui = state.ws_hub.has_ui_clients();
+            let has_mobile = state.ws_hub.has_mobile_clients();
+            if !has_ui && !has_mobile {
+                tokio::select! {
+                    _ = state.shutdown_notify.notified() => return,
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => continue,
+                }
+            }
+
+            let state_clone = state.clone();
+            let msg = tokio::task::spawn_blocking(move || {
+                let services = state_clone.config_store.get_services_map();
+                let info_enabled = services
+                    .get("info")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let media_enabled = services
+                    .get("media")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+
+                let mut update_data = serde_json::json!({
+                    "type": "UPDATE_STATE",
+                    "services": services,
+                    "server_id": generate_server_id(),
+                    "remote_access_url": state_clone.config_store.get_string("remote_access_url", ""),
+                    "safe_mode": false,
+                });
+
+                if info_enabled {
+                    update_data["system"] = state_clone.system.system_info();
+                } else {
+                    update_data["system"] = serde_json::json!({
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "platform": std::env::consts::OS,
+                    });
+                }
+
+                if media_enabled {
+                    if let Ok(media_val) = serde_json::to_value(state_clone.media.current_info()) {
+                        update_data["media"] = media_val;
+                    }
+                }
+
+                serde_json::json!({
+                    "type": "update",
+                    "data": update_data,
+                })
+            })
+            .await;
+
+            if let Ok(payload) = msg {
+                if has_ui {
+                    state.ws_hub.broadcast_ui(&payload);
+                }
+                if has_mobile {
+                    state.ws_hub.broadcast_mobile(&payload);
+                }
+            }
+
+            tokio::select! {
+                _ = state.shutdown_notify.notified() => return,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+            }
+        }
+    });
+}
+
 fn execute_power_command(command: &str, hybrid: bool) -> Result<(), (StatusCode, String)> {
     #[cfg(target_os = "windows")]
     {

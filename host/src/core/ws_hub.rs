@@ -71,6 +71,13 @@ impl WsHub {
         self.ui_count.load(Ordering::Relaxed) > 0
     }
 
+    pub fn has_mobile_clients(&self) -> bool {
+        self.mobile
+            .read()
+            .map(|m| !m.is_empty())
+            .unwrap_or(false)
+    }
+
     pub fn broadcast_ui(&self, payload: &serde_json::Value) {
         if let Ok(text) = serde_json::to_string(payload) {
             let _ = self.ui_tx.send(text);

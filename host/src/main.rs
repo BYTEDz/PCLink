@@ -38,6 +38,7 @@ async fn main() {
     features::transfers::TransferStore::spawn_stale_cleanup(state.clone());
     features::discovery::spawn_discovery(state.clone());
     features::ws_ui::spawn_python_ui_bridge(state.clone());
+    features::system::spawn_telemetry_broadcaster(state.clone());
 
     // Wait briefly for existing cert/key files on first boot
     for _ in 0..30 {
@@ -69,6 +70,20 @@ async fn main() {
             "/system/wake-on-lan/info",
             get(features::system::get_wol_info),
         )
+        .route("/info/media", get(features::media::get_media_info))
+        .route("/media", get(features::media::get_media_info))
+        .route("/media/", get(features::media::get_media_info))
+        .route("/media/command", post(features::media::media_command))
+        .route("/media/seek", post(features::media::seek_media_position))
+        .route("/system/volume", get(features::media::get_volume))
+        .route(
+            "/system/volume/set/:level",
+            post(features::media::set_volume),
+        )
+        .route("/utils/command", post(features::utils::run_command))
+        .route("/utils/clipboard", get(features::utils::get_clipboard))
+        .route("/utils/clipboard", post(features::utils::set_clipboard))
+        .route("/utils/screenshot", get(features::utils::get_screenshot))
         .route("/ws/ui", get(features::ws_ui::ws_ui_handler))
         .route(
             "/pairing/request",
