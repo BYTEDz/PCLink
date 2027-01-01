@@ -6,5 +6,6 @@ pub mod files;
 pub mod pairing;
 pub mod settings;
 pub mod shares;
+pub mod system;
 pub mod transfers;
 pub mod ws_ui;

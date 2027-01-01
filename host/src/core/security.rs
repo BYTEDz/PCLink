@@ -365,6 +365,23 @@ pub fn extract_web_session_token(headers: &HeaderMap) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+pub fn require_admin(req: &Request) -> Result<(), Response> {
+    if req
+        .headers()
+        .get("x-internal-verified-admin")
+        .and_then(|v| v.to_str().ok())
+        == Some("1")
+    {
+        Ok(())
+    } else {
+        Err(error_response(
+            StatusCode::UNAUTHORIZED,
+            "No session token",
+            None,
+        ))
+    }
+}
+
 pub fn query_param(query: &str, name: &str) -> Option<String> {
     for pair in query.split('&') {
         if pair.is_empty() {

@@ -6,6 +6,7 @@ use crate::core::ws_hub::WsHub;
 use crate::features::auth::WebAuthStore;
 use crate::features::pairing::PairingStore;
 use crate::features::shares::ShareStore;
+use crate::features::system::SystemMonitor;
 use crate::features::transfers::TransferStore;
 use reqwest::Client;
 use serde::Serialize;
@@ -35,6 +36,7 @@ pub struct AppState {
     pub transfers: TransferStore,
     pub ws_hub: WsHub,
     pub pairing: PairingStore,
+    pub system: SystemMonitor,
     pub started_at: Instant,
     pub health: RwLock<HealthSnapshot>,
     pub restart_notify: Notify,
@@ -57,6 +59,7 @@ impl AppState {
         let transfers = TransferStore::new(&config.app_data_dir);
         let ws_hub = WsHub::new();
         let pairing = PairingStore::new();
+        let system = SystemMonitor::new();
 
         let health = HealthSnapshot {
             python_healthy: false,
@@ -79,6 +82,7 @@ impl AppState {
             transfers,
             ws_hub,
             pairing,
+            system,
             started_at: Instant::now(),
             health: RwLock::new(health),
             restart_notify: Notify::new(),

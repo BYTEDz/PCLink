@@ -1,4 +1,4 @@
-use crate::core::security::{error_response, query_param};
+use crate::core::security::{error_response, query_param, require_admin};
 use crate::core::state::AppState;
 use crate::features::discovery::cert_fingerprint;
 use axum::{
@@ -100,23 +100,6 @@ pub struct IpChangePayload {
 #[derive(Deserialize)]
 struct PairingDecisionPayload {
     pairing_id: Option<String>,
-}
-
-fn require_admin(req: &Request) -> Result<(), Response> {
-    if req
-        .headers()
-        .get("x-internal-verified-admin")
-        .and_then(|v| v.to_str().ok())
-        == Some("1")
-    {
-        Ok(())
-    } else {
-        Err(error_response(
-            StatusCode::UNAUTHORIZED,
-            "No session token",
-            None,
-        ))
-    }
 }
 
 pub async fn pairing_request(

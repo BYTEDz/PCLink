@@ -20,6 +20,7 @@ rand = "0.8"
 dirs = "5"
 uuid = { version = "1", features = ["v4", "v5"] }
 if-addrs = "0.13"
+sysinfo = "0.33"
 rusqlite = { version = "0.32", features = ["bundled"] }
 hkdf = "0.12"
 pbkdf2 = "0.12"

@@ -1,5 +1,5 @@
 use crate::core::device_store::normalize_permissions_list;
-use crate::core::security::error_response;
+use crate::core::security::{error_response, require_admin};
 use crate::core::state::AppState;
 use axum::{
     extract::{Request, State},
@@ -13,23 +13,6 @@ use std::sync::Arc;
 #[derive(Deserialize)]
 pub struct CleanupThresholdPayload {
     threshold: Option<u64>,
-}
-
-fn require_admin(req: &Request) -> Result<(), Response> {
-    if req
-        .headers()
-        .get("x-internal-verified-admin")
-        .and_then(|v| v.to_str().ok())
-        == Some("1")
-    {
-        Ok(())
-    } else {
-        Err(error_response(
-            StatusCode::UNAUTHORIZED,
-            "No session token",
-            None,
-        ))
-    }
 }
 
 pub async fn get_services(State(state): State<Arc<AppState>>, req: Request) -> Response {

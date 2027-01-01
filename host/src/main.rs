@@ -51,6 +51,24 @@ async fn main() {
         .route("/_host/health", get(gateway::proxy::host_health))
         .route("/_host/restart", post(gateway::proxy::host_restart))
         .route("/heartbeat", get(features::files::native_heartbeat))
+        .route("/info/system", get(features::system::get_system_info))
+        .route("/info/disks", get(features::system::get_disks_info))
+        .route(
+            "/system/processes",
+            get(features::system::get_running_processes),
+        )
+        .route(
+            "/system/processes/kill",
+            post(features::system::kill_process),
+        )
+        .route(
+            "/system/power/:command",
+            post(features::system::power_command),
+        )
+        .route(
+            "/system/wake-on-lan/info",
+            get(features::system::get_wol_info),
+        )
         .route("/ws/ui", get(features::ws_ui::ws_ui_handler))
         .route(
             "/pairing/request",
