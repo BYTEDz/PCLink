@@ -1,0 +1,10 @@
+pub mod auth;
+pub mod devices;
+pub mod discovery;
+pub mod file_extras;
+pub mod files;
+pub mod pairing;
+pub mod settings;
+pub mod shares;
+pub mod transfers;
+pub mod ws_ui;

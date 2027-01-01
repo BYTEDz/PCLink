@@ -4,6 +4,7 @@
 
 import gettext
 import logging
+import os
 import shutil
 import sqlite3
 import threading
@@ -537,39 +538,47 @@ class DeviceManager:
             return cursor.rowcount > 0
 
     def get_device_by_id(self, device_id: str) -> Optional[Device]:
+        use_cache = os.environ.get("PCLINK_HOST_MANAGED") != "1"
         with self._lock:
-            cached = self._cache_by_id.get(device_id)
-            if cached is not None:
-                return cached
+            if use_cache:
+                cached = self._cache_by_id.get(device_id)
+                if cached is not None:
+                    return cached
             with self._get_connection() as conn:
                 cursor = conn.execute(
                     "SELECT * FROM devices WHERE device_id = ?", (device_id,)
                 )
                 row = cursor.fetchone()
                 if not row:
+                    self._cache_by_id.pop(device_id, None)
                     return None
                 dev = Device.from_dict(dict(row))
-                self._cache_by_id[dev.device_id] = dev
-                if dev.api_key:
-                    self._cache_by_key[dev.api_key] = dev
+                if use_cache:
+                    self._cache_by_id[dev.device_id] = dev
+                    if dev.api_key:
+                        self._cache_by_key[dev.api_key] = dev
                 return dev
 
     def get_device_by_api_key(self, api_key: str) -> Optional[Device]:
+        use_cache = os.environ.get("PCLINK_HOST_MANAGED") != "1"
         with self._lock:
-            cached = self._cache_by_key.get(api_key)
-            if cached is not None:
-                return cached
+            if use_cache:
+                cached = self._cache_by_key.get(api_key)
+                if cached is not None:
+                    return cached
             with self._get_connection() as conn:
                 cursor = conn.execute(
                     "SELECT * FROM devices WHERE api_key = ?", (api_key,)
                 )
                 row = cursor.fetchone()
                 if not row:
+                    self._cache_by_key.pop(api_key, None)
                     return None
                 dev = Device.from_dict(dict(row))
-                self._cache_by_id[dev.device_id] = dev
-                if dev.api_key:
-                    self._cache_by_key[dev.api_key] = dev
+                if use_cache:
+                    self._cache_by_id[dev.device_id] = dev
+                    if dev.api_key:
+                        self._cache_by_key[dev.api_key] = dev
                 return dev
 
     def update_device_ip(self, device_id: str, new_ip: str) -> bool:

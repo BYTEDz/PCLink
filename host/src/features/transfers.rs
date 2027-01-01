@@ -1,8 +1,8 @@
-use crate::files::{
+use crate::core::security::{error_response, extract_token, query_param};
+use crate::core::state::AppState;
+use crate::features::files::{
     encode_rfc5987, move_path, parse_byte_range, unique_path, validate_filename, validate_user_path,
 };
-use crate::security::{error_response, extract_token, query_param};
-use crate::state::AppState;
 use axum::{
     body::Body,
     extract::{Path as AxumPath, Request, State},
@@ -120,33 +120,47 @@ impl TransferStore {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
-                let cutoff = state
-                    .stores
-                    .get_transfer_cleanup_days()
-                    .saturating_mul(24 * 60 * 60);
-                let now = unix_now();
-                for directory in [&state.transfers.uploads_dir, &state.transfers.downloads_dir] {
-                    let mut entries = match tokio::fs::read_dir(directory).await {
-                        Ok(entries) => entries,
-                        Err(_) => continue,
-                    };
-                    while let Ok(Some(entry)) = entries.next_entry().await {
-                        let modified = entry
-                            .metadata()
-                            .await
-                            .ok()
-                            .and_then(|metadata| metadata.modified().ok())
-                            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-                            .map(|duration| duration.as_secs())
-                            .unwrap_or(0);
-                        if modified == 0 || now as u64 <= modified.saturating_add(cutoff) {
-                            continue;
-                        }
-                        let _ = tokio::fs::remove_file(entry.path()).await;
-                    }
-                }
+                let days = state.config_store.get_transfer_cleanup_days();
+                let _ = state.transfers.execute_cleanup(days).await;
             }
         });
+    }
+
+    pub async fn cleanup_stats(&self, days: u64) -> (u64, u64) {
+        let cutoff = days.saturating_mul(24 * 60 * 60);
+        let now = unix_now() as u64;
+        let stale_up = count_stale_meta(&self.uploads_dir, &["meta"], now, cutoff).await;
+        let stale_dn = count_stale_meta(&self.downloads_dir, &["meta", "json"], now, cutoff).await;
+        (stale_up, stale_dn)
+    }
+
+    pub async fn execute_cleanup(&self, days: u64) -> u64 {
+        let cutoff = days.saturating_mul(24 * 60 * 60);
+        let now = unix_now() as u64;
+        let mut cleaned = 0u64;
+        for directory in [&self.uploads_dir, &self.downloads_dir] {
+            let mut entries = match tokio::fs::read_dir(directory).await {
+                Ok(entries) => entries,
+                Err(_) => continue,
+            };
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                let modified = entry
+                    .metadata()
+                    .await
+                    .ok()
+                    .and_then(|metadata| metadata.modified().ok())
+                    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                    .map(|duration| duration.as_secs())
+                    .unwrap_or(0);
+                if modified == 0 || now <= modified.saturating_add(cutoff) {
+                    continue;
+                }
+                if tokio::fs::remove_file(entry.path()).await.is_ok() {
+                    cleaned += 1;
+                }
+            }
+        }
+        cleaned
     }
 
     fn upload_paths(&self, id: &str) -> Result<(PathBuf, PathBuf), &'static str> {
@@ -675,7 +689,7 @@ fn require_device_id(state: &AppState, req: &Request) -> Result<String, Response
     let token = extract_token(req.headers(), req.uri().query().unwrap_or(""))
         .ok_or_else(|| error_response(StatusCode::UNAUTHORIZED, "Missing API Key", None))?;
     let device = state
-        .stores
+        .device_store
         .get_device_by_api_key(&token)
         .ok_or_else(|| error_response(StatusCode::FORBIDDEN, "DEVICE_REVOKED", None))?;
     if !device.is_approved {
@@ -706,6 +720,36 @@ fn generate_uuid() -> String {
         bytes[0],bytes[1],bytes[2],bytes[3],bytes[4],bytes[5],bytes[6],bytes[7],
         bytes[8],bytes[9],bytes[10],bytes[11],bytes[12],bytes[13],bytes[14],bytes[15]
     )
+}
+
+async fn count_stale_meta(dir: &Path, exts: &[&str], now: u64, cutoff: u64) -> u64 {
+    let mut count = 0u64;
+    let mut entries = match tokio::fs::read_dir(dir).await {
+        Ok(entries) => entries,
+        Err(_) => return 0,
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        let matches_ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| exts.contains(&e));
+        if !matches_ext {
+            continue;
+        }
+        let modified = entry
+            .metadata()
+            .await
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if modified > 0 && now > modified.saturating_add(cutoff) {
+            count += 1;
+        }
+    }
+    count
 }
 
 fn unix_now() -> f64 {

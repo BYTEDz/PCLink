@@ -1,13 +1,13 @@
-use crate::files::validate_user_path;
-use crate::security::{error_response, extract_token};
-use crate::state::AppState;
+use crate::core::security::{error_response, extract_token};
+use crate::core::state::AppState;
+use crate::features::files::validate_user_path;
 use axum::{
     extract::{Path as AxumPath, Request, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use rand::RngCore;
 use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -178,6 +178,42 @@ impl ShareStore {
             .map(|_| ())
             .map_err(|error| error.to_string())
     }
+
+    pub fn validate_share_token(&self, token: &str, file_path: &str) -> bool {
+        if token.is_empty() || file_path.is_empty() {
+            return false;
+        }
+        let _ = self.ensure_conn();
+        let row: Option<(String, Option<String>)> = {
+            let guard = self.conn.lock().unwrap();
+            let Some(conn) = guard.as_ref() else {
+                return false;
+            };
+            conn.query_row(
+                "SELECT file_path, expires_at FROM shared_links WHERE token = ?",
+                [token],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok()
+        };
+        let Some((stored_path, expires_at_opt)) = row else {
+            return false;
+        };
+        if stored_path != file_path {
+            return false;
+        }
+        if let Some(exp_str) = expires_at_opt {
+            if !exp_str.is_empty() {
+                if let Ok(exp_dt) = DateTime::parse_from_rfc3339(&exp_str) {
+                    if Utc::now() > exp_dt.with_timezone(&Utc) {
+                        let _ = self.revoke(token);
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
 }
 
 pub async fn create_share_link(State(state): State<Arc<AppState>>, req: Request) -> Response {
@@ -203,7 +239,7 @@ pub async fn create_share_link(State(state): State<Arc<AppState>>, req: Request)
     }
     let device_id = token
         .as_deref()
-        .and_then(|token| state.stores.get_device_by_api_key(token))
+        .and_then(|token| state.device_store.get_device_by_api_key(token))
         .map(|device| device.device_id)
         .unwrap_or_else(|| "unknown_device".to_string());
     let share_token =
@@ -234,7 +270,7 @@ pub async fn list_shares(State(state): State<Arc<AppState>>, req: Request) -> Re
     } else {
         let token = extract_token(req.headers(), req.uri().query().unwrap_or(""));
         token
-            .and_then(|token| state.stores.get_device_by_api_key(&token))
+            .and_then(|token| state.device_store.get_device_by_api_key(&token))
             .map(|device| device.device_id)
     };
     let rows = match state.share_store.list_shares(device_id.as_deref()) {
@@ -244,10 +280,14 @@ pub async fn list_shares(State(state): State<Arc<AppState>>, req: Request) -> Re
     let shares = rows
         .into_iter()
         .map(|(token, file_path, created_at, expires_at, device_id)| {
-            let device_name = state
-                .stores
-                .get_device_name_by_id(&device_id)
-                .unwrap_or_else(|| device_id.clone());
+            let device_name = if device_id == "unknown_device" {
+                "Web UI".to_string()
+            } else {
+                state
+                    .device_store
+                    .get_device_name_by_id(&device_id)
+                    .unwrap_or_else(|| device_id.clone())
+            };
             ShareEntry {
                 token,
                 file_path,
@@ -274,7 +314,7 @@ pub async fn revoke_share(
     if !is_web {
         let api_token = extract_token(req.headers(), req.uri().query().unwrap_or(""));
         let owner = api_token
-            .and_then(|token| state.stores.get_device_by_api_key(&token))
+            .and_then(|token| state.device_store.get_device_by_api_key(&token))
             .map(|device| device.device_id);
         if owner.as_deref() != state.share_store.owner(&token).as_deref() {
             return error_response(StatusCode::NOT_FOUND, "Share token not found", None);

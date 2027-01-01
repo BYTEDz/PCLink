@@ -622,7 +622,8 @@ class ServerController:
     def activate_secure_mode(self):
         log.info("Activating secure mode...")
         self.mobile_api_enabled = True
-        if not self.discovery_service:
+        host_managed = os.environ.get("PCLINK_HOST_MANAGED") == "1"
+        if not host_managed and not self.discovery_service:
             hostname = socket.gethostname()
             self.discovery_service = DiscoveryService(self.get_port(), hostname)
             self.discovery_service.start()

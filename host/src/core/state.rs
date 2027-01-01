@@ -1,9 +1,12 @@
-use crate::config::HostConfig;
-use crate::e2ee::E2eeCipher;
-use crate::shares::ShareStore;
-use crate::stores::HostStores;
-use crate::transfers::TransferStore;
-use crate::web_auth::WebAuthStore;
+use crate::core::config::HostConfig;
+use crate::core::config_store::ConfigStore;
+use crate::core::device_store::DeviceStore;
+use crate::core::e2ee::E2eeCipher;
+use crate::core::ws_hub::WsHub;
+use crate::features::auth::WebAuthStore;
+use crate::features::pairing::PairingStore;
+use crate::features::shares::ShareStore;
+use crate::features::transfers::TransferStore;
 use reqwest::Client;
 use serde::Serialize;
 use std::sync::Arc;
@@ -24,11 +27,14 @@ pub struct HealthSnapshot {
 pub struct AppState {
     pub config: HostConfig,
     pub http_client: Client,
-    pub stores: HostStores,
+    pub config_store: ConfigStore,
+    pub device_store: DeviceStore,
     pub e2ee: E2eeCipher,
     pub web_auth: WebAuthStore,
     pub share_store: ShareStore,
     pub transfers: TransferStore,
+    pub ws_hub: WsHub,
+    pub pairing: PairingStore,
     pub started_at: Instant,
     pub health: RwLock<HealthSnapshot>,
     pub restart_notify: Notify,
@@ -43,11 +49,14 @@ impl AppState {
             .build()
             .expect("failed to construct loopback HTTP client");
 
-        let stores = HostStores::new(&config.app_data_dir);
+        let config_store = ConfigStore::new(&config.app_data_dir);
+        let device_store = DeviceStore::new(&config.app_data_dir);
         let e2ee = E2eeCipher::new();
         let web_auth = WebAuthStore::new(&config.app_data_dir);
         let share_store = ShareStore::new(&config.app_data_dir);
         let transfers = TransferStore::new(&config.app_data_dir);
+        let ws_hub = WsHub::new();
+        let pairing = PairingStore::new();
 
         let health = HealthSnapshot {
             python_healthy: false,
@@ -62,11 +71,14 @@ impl AppState {
         Arc::new(Self {
             config,
             http_client,
-            stores,
+            config_store,
+            device_store,
             e2ee,
             web_auth,
             share_store,
             transfers,
+            ws_hub,
+            pairing,
             started_at: Instant::now(),
             health: RwLock::new(health),
             restart_notify: Notify::new(),

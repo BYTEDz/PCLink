@@ -1,15 +1,6 @@
-mod config;
-mod e2ee;
-mod file_extras;
-mod files;
-mod proxy;
-mod security;
-mod shares;
-mod state;
-mod stores;
-mod supervisor;
-mod transfers;
-mod web_auth;
+mod core;
+mod features;
+mod gateway;
 
 use axum::{
     routing::{delete, get, patch, post},
@@ -31,7 +22,7 @@ async fn main() {
         )
         .init();
 
-    let cfg = config::HostConfig::load();
+    let cfg = core::config::HostConfig::load();
     info!(
         "Starting pclink-host on 0.0.0.0:{} (upstream 127.0.0.1:{})",
         cfg.public_port, cfg.internal_port
@@ -39,12 +30,14 @@ async fn main() {
     info!("App data dir: {}", cfg.app_data_dir.display());
     info!("Python binary: {}", cfg.python_bin);
 
-    let state = state::AppState::new(cfg.clone());
+    let state = core::state::AppState::new(cfg.clone());
 
     // Spawn Python supervisor in background
     let sup_state = state.clone();
-    let sup_task = tokio::spawn(supervisor::run_supervisor(sup_state));
-    transfers::TransferStore::spawn_stale_cleanup(state.clone());
+    let sup_task = tokio::spawn(gateway::supervisor::run_supervisor(sup_state));
+    features::transfers::TransferStore::spawn_stale_cleanup(state.clone());
+    features::discovery::spawn_discovery(state.clone());
+    features::ws_ui::spawn_python_ui_bridge(state.clone());
 
     // Wait briefly for existing cert/key files on first boot
     for _ in 0..30 {
@@ -55,75 +48,188 @@ async fn main() {
     }
 
     let app = Router::new()
-        .route("/_host/health", get(proxy::host_health))
-        .route("/_host/restart", post(proxy::host_restart))
-        .route("/heartbeat", get(files::native_heartbeat))
-        .route("/auth/status", get(web_auth::auth_status))
-        .route("/auth/check", get(web_auth::auth_check))
-        .route("/auth/login", post(web_auth::auth_login))
-        .route("/auth/logout", post(web_auth::auth_logout))
+        .route("/_host/health", get(gateway::proxy::host_health))
+        .route("/_host/restart", post(gateway::proxy::host_restart))
+        .route("/heartbeat", get(features::files::native_heartbeat))
+        .route("/ws/ui", get(features::ws_ui::ws_ui_handler))
+        .route(
+            "/pairing/request",
+            post(features::pairing::pairing_request),
+        )
+        .route(
+            "/pairing/reconnect",
+            post(features::pairing::pairing_reconnect),
+        )
+        .route(
+            "/pairing/ip-change",
+            post(features::pairing::notify_ip_change),
+        )
+        .route(
+            "/ui/pairing/list",
+            get(features::pairing::list_pending_pairings),
+        )
+        .route(
+            "/ui/pairing/approve",
+            post(features::pairing::approve_pairing),
+        )
+        .route("/ui/pairing/deny", post(features::pairing::deny_pairing))
+        .route(
+            "/ui/devices",
+            get(features::devices::get_connected_devices),
+        )
+        .route(
+            "/ui/devices/remove-all",
+            post(features::devices::remove_all_devices),
+        )
+        .route(
+            "/ui/devices/revoke",
+            post(features::devices::revoke_single_device),
+        )
+        .route("/ui/devices/ban", post(features::devices::ban_device))
+        .route("/ui/devices/unban", post(features::devices::unban_hardware))
+        .route(
+            "/ui/devices/:device_id/permissions",
+            post(features::devices::update_device_permission),
+        )
+        .route(
+            "/ui/devices/:device_id/permissions/bulk",
+            post(features::devices::update_device_permissions_bulk),
+        )
+        .route(
+            "/ui/devices/settings/defaults/permissions",
+            post(features::devices::update_default_permissions),
+        )
+        .route(
+            "/settings/defaults/permissions",
+            post(features::devices::update_default_permissions),
+        )
+        .route(
+            "/ui/services/toggle",
+            post(features::devices::toggle_service),
+        )
+        .route("/ui/services", get(features::settings::get_services))
+        .route("/ui/services/", get(features::settings::get_services))
+        .route(
+            "/ui/services/list",
+            get(features::settings::list_services_states),
+        )
+        .route(
+            "/ui/devices/blacklist",
+            get(features::settings::get_banned_list),
+        )
+        .route(
+            "/ui/devices/settings/defaults/permissions",
+            get(features::settings::get_default_permissions),
+        )
+        .route(
+            "/settings/defaults/permissions",
+            get(features::settings::get_default_permissions),
+        )
+        .route(
+            "/transfers/cleanup/status",
+            get(features::settings::get_transfer_cleanup_status),
+        )
+        .route(
+            "/transfers/cleanup/execute",
+            post(features::settings::execute_transfer_cleanup),
+        )
+        .route(
+            "/transfers/cleanup/config",
+            post(features::settings::update_transfer_cleanup_config),
+        )
+        .route("/auth/status", get(features::auth::auth_status))
+        .route("/auth/check", get(features::auth::auth_check))
+        .route("/auth/login", post(features::auth::auth_login))
+        .route("/auth/logout", post(features::auth::auth_logout))
         .route(
             "/auth/change-password",
-            post(web_auth::auth_change_password),
+            post(features::auth::auth_change_password),
         )
-        .route("/files/browse", get(files::native_browse))
-        .route("/files/download", get(files::native_download))
-        .route("/files/stream", get(files::native_stream))
-        .route("/files/thumbnail", get(file_extras::native_thumbnail))
-        .route("/files/media-info", get(file_extras::native_media_info))
-        .route("/files/compress", post(file_extras::native_compress))
-        .route("/files/extract", post(file_extras::native_extract))
-        .route("/files/open", post(file_extras::native_open))
-        .route("/files/create-folder", post(files::native_create_folder))
-        .route("/files/rename", patch(files::native_rename))
-        .route("/files/delete", post(files::native_delete))
-        .route("/files/paste", post(files::native_paste))
-        .route("/files/batch-rename", post(files::native_batch_rename))
-        .route("/files/share", post(shares::create_share_link))
-        .route("/files/shares", get(shares::list_shares))
-        .route("/files/shares/:share_token", delete(shares::revoke_share))
-        .route("/files/upload/config", get(transfers::get_upload_config))
-        .route("/files/upload/initiate", post(transfers::initiate_upload))
+        .route("/files/browse", get(features::files::native_browse))
+        .route("/files/download", get(features::files::native_download))
+        .route("/files/stream", get(features::files::native_stream))
+        .route(
+            "/files/thumbnail",
+            get(features::file_extras::native_thumbnail),
+        )
+        .route(
+            "/files/media-info",
+            get(features::file_extras::native_media_info),
+        )
+        .route(
+            "/files/compress",
+            post(features::file_extras::native_compress),
+        )
+        .route(
+            "/files/extract",
+            post(features::file_extras::native_extract),
+        )
+        .route("/files/open", post(features::file_extras::native_open))
+        .route(
+            "/files/create-folder",
+            post(features::files::native_create_folder),
+        )
+        .route("/files/rename", patch(features::files::native_rename))
+        .route("/files/delete", post(features::files::native_delete))
+        .route("/files/paste", post(features::files::native_paste))
+        .route(
+            "/files/batch-rename",
+            post(features::files::native_batch_rename),
+        )
+        .route("/files/share", post(features::shares::create_share_link))
+        .route("/files/shares", get(features::shares::list_shares))
+        .route(
+            "/files/shares/:share_token",
+            delete(features::shares::revoke_share),
+        )
+        .route(
+            "/files/upload/config",
+            get(features::transfers::get_upload_config),
+        )
+        .route(
+            "/files/upload/initiate",
+            post(features::transfers::initiate_upload),
+        )
         .route(
             "/files/upload/status/:upload_id",
-            get(transfers::get_upload_status),
+            get(features::transfers::get_upload_status),
         )
         .route(
             "/files/upload/chunk/:upload_id",
-            post(transfers::upload_chunk),
+            post(features::transfers::upload_chunk),
         )
         .route(
             "/files/upload/complete/:upload_id",
-            post(transfers::complete_upload),
+            post(features::transfers::complete_upload),
         )
         .route(
             "/files/upload/cancel/:upload_id",
-            delete(transfers::cancel_upload),
+            delete(features::transfers::cancel_upload),
         )
         .route(
             "/files/download/config",
-            get(transfers::get_download_config),
+            get(features::transfers::get_download_config),
         )
         .route(
             "/files/download/initiate",
-            post(transfers::initiate_download),
+            post(features::transfers::initiate_download),
         )
         .route(
             "/files/download/status/:download_id",
-            get(transfers::get_download_status),
+            get(features::transfers::get_download_status),
         )
         .route(
             "/files/download/chunk/:download_id",
-            get(transfers::download_chunk),
+            get(features::transfers::download_chunk),
         )
         .route(
             "/files/download/cancel/:download_id",
-            delete(transfers::cancel_download),
+            delete(features::transfers::cancel_download),
         )
-        .fallback(proxy::proxy_handler)
+        .fallback(gateway::proxy::proxy_handler)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            security::security_middleware,
+            core::security::security_middleware,
         ))
         .with_state(state.clone());
 

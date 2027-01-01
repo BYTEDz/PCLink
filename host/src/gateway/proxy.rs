@@ -1,4 +1,6 @@
-use crate::state::AppState;
+use crate::core::security::{error_response, extract_token};
+use crate::core::state::AppState;
+use crate::core::ws_hub::MobileConnGuard;
 use axum::{
     body::Body,
     extract::{
@@ -181,6 +183,28 @@ async fn proxy_websocket(
     req_headers: HeaderMap,
     peer: SocketAddr,
 ) -> Response {
+    let (path, query) = path_and_query
+        .split_once('?')
+        .unwrap_or((path_and_query.as_str(), ""));
+    let is_wan =
+        req_headers.contains_key("cf-ray") || req_headers.contains_key("cf-connecting-ip");
+    let mobile_device_id = if path == "/ws" {
+        let Some(tk) = extract_token(&req_headers, query) else {
+            return error_response(StatusCode::FORBIDDEN, "MISSING_TOKEN", None);
+        };
+        let Some(dev) = state
+            .device_store
+            .get_device_by_api_key(&tk)
+            .filter(|dev| dev.is_approved)
+        else {
+            warn!("BLOCKED: Revoked or invalid device attempted /ws upgrade");
+            return error_response(StatusCode::FORBIDDEN, "INVALID_OR_REVOKED_TOKEN", None);
+        };
+        Some(dev.device_id)
+    } else {
+        None
+    };
+
     let target_url = format!("{}{}", state.config.upstream_ws_base(), path_and_query);
     let mut upstream_req = match target_url.into_client_request() {
         Ok(r) => r,
@@ -222,7 +246,9 @@ async fn proxy_websocket(
         }
     };
 
-    ws.on_upgrade(move |client_ws| pump_websockets(client_ws, upstream_ws))
+    ws.on_upgrade(move |client_ws| {
+        pump_websockets(client_ws, upstream_ws, state, mobile_device_id, is_wan)
+    })
 }
 
 async fn pump_websockets(
@@ -230,12 +256,55 @@ async fn pump_websockets(
     upstream_ws: tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
+    state: Arc<AppState>,
+    mobile_device_id: Option<String>,
+    is_relay: bool,
 ) {
     let (mut client_tx, mut client_rx) = client_ws.split();
     let (mut upstream_tx, mut upstream_rx) = upstream_ws.split();
 
+    let (guard, disconnect, mut inject_rx): (
+        Option<MobileConnGuard>,
+        Option<Arc<tokio::sync::Notify>>,
+        Option<tokio::sync::mpsc::Receiver<String>>,
+    ) = if let Some(ref dev_id) = mobile_device_id {
+        let (g, d, r) = state.ws_hub.register_mobile(dev_id, is_relay);
+        state
+            .ws_hub
+            .broadcast_ui(&serde_json::json!({ "type": "devices_changed" }));
+        (Some(g), Some(d), Some(r))
+    } else {
+        (None, None, None)
+    };
+
     loop {
         tokio::select! {
+            _ = async {
+                match disconnect.as_ref() {
+                    Some(n) => n.notified().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                let _ = client_tx
+                    .send(AxumMsg::Close(Some(AxumCloseFrame {
+                        code: 4003,
+                        reason: "Device revoked".into(),
+                    })))
+                    .await;
+                break;
+            }
+            injected = async {
+                match inject_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending::<Option<String>>().await,
+                }
+            } => {
+                if let Some(text) = injected {
+                    if client_tx.send(AxumMsg::Text(text)).await.is_err() {
+                        break;
+                    }
+                }
+            }
             msg = client_rx.next() => {
                 match msg {
                     Some(Ok(m)) => {
@@ -263,6 +332,13 @@ async fn pump_websockets(
                 }
             }
         }
+    }
+
+    drop(guard);
+    if mobile_device_id.is_some() {
+        state
+            .ws_hub
+            .broadcast_ui(&serde_json::json!({ "type": "devices_changed" }));
     }
     debug!("WebSocket tunnel closed");
 }

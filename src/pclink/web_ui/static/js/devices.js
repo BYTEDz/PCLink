@@ -234,7 +234,22 @@ window.denyPairing = async () => { if (!window.pclinkUI?.pendingPairingRequest) 
 window.banDevice = async (id) => { if (window.pclinkUI) await window.pclinkUI.banDevice(id); };
 window.unbanHardware = async (hwid) => { if (window.pclinkUI) await window.pclinkUI.unbanHardware(hwid); };
 window.loadBlacklist = async () => { if (window.pclinkUI) await window.pclinkUI.loadBlacklist(); };
-window.revokeDevice = async (id) => { if (await window.confirmDialog('Revoke this device session? It will be disconnected immediately.', { title: 'Revoke Access', danger: true })) { await window.pclinkUI.webUICall(`/ui/devices/revoke?device_id=${id}`, { method: 'POST' }); window.pclinkUI.loadDevices(); } };
+window.revokeDevice = async (id) => {
+    if (!await window.confirmDialog('Revoke this device session? It will be disconnected immediately.', { title: 'Revoke Access', danger: true })) return;
+    try {
+        const res = await window.pclinkUI.webUICall(`/ui/devices/revoke?device_id=${id}`, { method: 'POST' });
+        if (res.ok) {
+            window.closeSidePanel();
+            window.pclinkUI.showToast('Revoked', 'Device access revoked', 'success');
+        } else {
+            const data = await res.json().catch(() => ({}));
+            window.pclinkUI.showToast('Error', data.detail || data.message || 'Failed to revoke device', 'error');
+        }
+    } catch (e) {
+        window.pclinkUI.showToast('Error', 'Connection error while revoking device', 'error');
+    }
+    window.pclinkUI.loadDevices();
+};
 window.removeAllDevices = async () => { if (await window.confirmDialog('Remove ALL paired devices? They will need to re-pair to reconnect.', { title: 'Clear Fleet', danger: true })) { await window.pclinkUI.webUICall('/ui/devices/remove-all', { method: 'POST' }); window.pclinkUI.loadDevices(); } };
 
 window.openDevicePanel = async function (deviceId) {

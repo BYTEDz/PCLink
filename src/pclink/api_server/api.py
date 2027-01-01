@@ -270,31 +270,33 @@ def create_api_app(controller_instance, connected_devices: Dict) -> FastAPI:
     app.include_router(server_core)
     app.include_router(server_mgmt)
 
-    app.include_router(devices_router)
-    app.include_router(pairing_mgmt, dependencies=[WEB_AUTH])
-    app.include_router(pairing_mobile)
+    if not host_managed:
+        app.include_router(devices_router)
+        app.include_router(pairing_mgmt, dependencies=[WEB_AUTH])
+        app.include_router(pairing_mobile)
+
+        @app.get("/ui/devices", dependencies=[WEB_AUTH])
+        async def ui_devices_alias(
+            request: Request,
+            include_unapproved: bool = Query(False),
+        ):
+            return await get_connected_devices(
+                request, include_unapproved=include_unapproved
+            )
+
+        @app.get("/settings/defaults/permissions", dependencies=[WEB_AUTH])
+        async def ui_default_perms_alias():
+            from .routers.devices import get_default_permissions
+
+            return await get_default_permissions()
+
+        @app.post("/settings/defaults/permissions", dependencies=[WEB_AUTH])
+        async def ui_update_default_perms_alias(payload: Dict[str, Any]):
+            from .routers.devices import update_default_permissions
+
+            return await update_default_permissions(payload)
+
     app.include_router(repair_router, prefix="/ui/repair", dependencies=[WEB_AUTH])
-
-    @app.get("/ui/devices", dependencies=[WEB_AUTH])
-    async def ui_devices_alias(
-        request: Request,
-        include_unapproved: bool = Query(False),
-    ):
-        return await get_connected_devices(
-            request, include_unapproved=include_unapproved
-        )
-
-    @app.get("/settings/defaults/permissions", dependencies=[WEB_AUTH])
-    async def ui_default_perms_alias():
-        from .routers.devices import get_default_permissions
-
-        return await get_default_permissions()
-
-    @app.post("/settings/defaults/permissions", dependencies=[WEB_AUTH])
-    async def ui_update_default_perms_alias(payload: Dict[str, Any]):
-        from .routers.devices import update_default_permissions
-
-        return await update_default_permissions(payload)
 
     app.include_router(ws_router)
 

@@ -1,4 +1,4 @@
-use crate::state::AppState;
+use crate::core::state::AppState;
 use axum::{
     body::{to_bytes, Body},
     extract::{ConnectInfo, Request, State},
@@ -127,7 +127,7 @@ pub async fn security_middleware(
             && req_path
                 .as_deref()
                 .zip(req_token.as_deref())
-                .map(|(p, t)| state.stores.validate_share_token(t, p))
+                .map(|(p, t)| state.share_store.validate_share_token(t, p))
                 .unwrap_or(false);
         if !valid_share {
             warn!("BLOCKED: Plaintext WAN request without E2EE: {method} {path}");
@@ -165,7 +165,7 @@ pub async fn security_middleware(
     let mut e2ee_aes_key: Option<[u8; 32]> = None;
     if has_e2ee {
         if let Some(ref tk) = token {
-            if let Some(device) = state.stores.get_device_by_api_key(tk) {
+            if let Some(device) = state.device_store.get_device_by_api_key(tk) {
                 if let Ok(aes_key) = state.e2ee.derive_key(&device.api_key) {
                     let (mut parts, body) = req.into_parts();
                     let body_bytes = match to_bytes(body, MAX_E2EE_BODY_BYTES).await {
@@ -230,7 +230,7 @@ pub async fn security_middleware(
             .find(|(prefix, _)| path.starts_with(prefix))
             .map(|(_, svc)| *svc)
         {
-            if !state.stores.is_service_enabled(target_service, true) {
+            if !state.config_store.is_service_enabled(target_service, true) {
                 return error_response(
                     StatusCode::FORBIDDEN,
                     &format!("The '{target_service}' service is currently disabled globally."),
@@ -247,13 +247,13 @@ pub async fn security_middleware(
                     if let (Some(req_path), Some(tk)) =
                         (query_param(&query, "path"), token.as_deref())
                     {
-                        authorized = state.stores.validate_share_token(tk, &req_path);
+                        authorized = state.share_store.validate_share_token(tk, &req_path);
                     }
                 }
                 if !authorized {
                     match token.as_deref() {
                         Some(tk) => {
-                            if let Some(device) = state.stores.get_device_by_api_key(tk) {
+                            if let Some(device) = state.device_store.get_device_by_api_key(tk) {
                                 if !device.is_approved {
                                     return error_response(
                                         StatusCode::FORBIDDEN,

@@ -1,5 +1,5 @@
-use crate::security::{error_response, extract_web_session_token};
-use crate::state::AppState;
+use crate::core::security::{error_response, extract_web_session_token};
+use crate::core::state::AppState;
 use axum::{
     extract::{ConnectInfo, Request, State},
     http::{header, HeaderValue, StatusCode},
@@ -169,6 +169,12 @@ impl WebAuthStore {
             .ok();
         inner.sessions.clear();
         Ok(())
+    }
+
+    pub fn is_setup_completed(&self) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        self.sync_from_disk(&mut inner);
+        inner.config.setup_completed
     }
 
     pub fn session_info(&self) -> serde_json::Value {

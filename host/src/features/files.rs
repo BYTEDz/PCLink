@@ -1,5 +1,5 @@
-use crate::security::{error_response, extract_token, query_param};
-use crate::state::AppState;
+use crate::core::security::{error_response, extract_token, query_param};
+use crate::core::state::AppState;
 use axum::{
     body::Body,
     extract::{Request, State},
@@ -147,11 +147,11 @@ async fn serve_file(state: Arc<AppState>, req: Request, inline: bool) -> Respons
         let is_share = token
             .as_deref()
             .filter(|_| !inline)
-            .map(|token| state.stores.validate_share_token(token, &raw_path))
+            .map(|token| state.share_store.validate_share_token(token, &raw_path))
             .unwrap_or(false);
         let authorized = token
             .as_deref()
-            .and_then(|token| state.stores.get_device_by_api_key(token))
+            .and_then(|token| state.device_store.get_device_by_api_key(token))
             .is_some_and(|device| device.is_approved && device.permissions.contains("files_read"));
         if !is_share && !authorized {
             return error_response(
@@ -449,6 +449,25 @@ pub async fn native_paste(Json(payload): Json<PastePayload>) -> Response {
                 failed.push(serde_json::json!({"path": source_text, "reason": error.to_string()}))
             }
         }
+    }
+    if !conflicts.is_empty() {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "code": "CONFLICT",
+                "message": "Conflicts",
+                "retryable": false,
+                "details": { "conflicting_items": conflicts },
+                "detail": {
+                    "message": "Conflicts",
+                    "conflicting_items": conflicts
+                },
+                "succeeded": succeeded,
+                "failed": failed,
+                "conflicts": conflicts
+            })),
+        )
+            .into_response();
     }
     Json(serde_json::json!({
         "succeeded": succeeded,
