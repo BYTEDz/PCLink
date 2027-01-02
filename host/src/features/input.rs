@@ -26,6 +26,7 @@ enum InputCmd {
     KeyUp { key: String, modifiers: Vec<String> },
     KeyPress { key: String, modifiers: Vec<String> },
     TypeText { text: String },
+    ReleaseAll,
 }
 
 struct RateLimiter {
@@ -158,6 +159,10 @@ impl InputEngine {
         let _ = self.tx.send(InputCmd::TypeText {
             text: text.to_string(),
         });
+    }
+
+    pub fn release_all(&self) {
+        let _ = self.tx.send(InputCmd::ReleaseAll);
     }
 }
 
@@ -322,6 +327,7 @@ pub async fn scroll_mouse(
 #[cfg(target_os = "linux")]
 struct PlatformInput {
     dev: Option<evdev::uinput::VirtualDevice>,
+    pressed_keys: std::collections::HashSet<u16>,
 }
 
 #[cfg(target_os = "linux")]
@@ -362,7 +368,10 @@ impl PlatformInput {
                 "Could not initialize /dev/uinput virtual input device; falling back to wtype/xdotool where available"
             );
         }
-        Self { dev }
+        Self {
+            dev,
+            pressed_keys: std::collections::HashSet::new(),
+        }
     }
 
     fn is_available(&self) -> bool {
@@ -408,12 +417,14 @@ impl PlatformInput {
                 if let Some(dev) = self.dev.as_mut() {
                     let btn = map_linux_button(&button);
                     let _ = dev.emit(&[InputEvent::new(EventType::KEY.0, btn.0, 1)]);
+                    self.pressed_keys.insert(btn.0);
                 }
             }
             InputCmd::MouseUp { button } => {
                 if let Some(dev) = self.dev.as_mut() {
                     let btn = map_linux_button(&button);
                     let _ = dev.emit(&[InputEvent::new(EventType::KEY.0, btn.0, 0)]);
+                    self.pressed_keys.remove(&btn.0);
                 }
             }
             InputCmd::MouseClick { button, clicks } => {
@@ -431,6 +442,12 @@ impl PlatformInput {
             }
             InputCmd::RawKey { scan_code, is_down } => {
                 if let Some(dev) = self.dev.as_mut() {
+                    if is_down {
+                        tracing::info!("uinput raw_key DOWN scancode={scan_code}");
+                        self.pressed_keys.insert(scan_code);
+                    } else {
+                        self.pressed_keys.remove(&scan_code);
+                    }
                     let val = if is_down { 1 } else { 0 };
                     let _ = dev.emit(&[InputEvent::new(EventType::KEY.0, scan_code, val)]);
                 }
@@ -442,11 +459,13 @@ impl PlatformInput {
                         if shift && !mods.contains(&KeyCode::KEY_LEFTSHIFT) {
                             mods.push(KeyCode::KEY_LEFTSHIFT);
                         }
-                        let mut events: Vec<InputEvent> = mods
-                            .iter()
-                            .map(|m| InputEvent::new(EventType::KEY.0, m.0, 1))
-                            .collect();
+                        let mut events: Vec<InputEvent> = Vec::with_capacity(mods.len() + 1);
+                        for m in &mods {
+                            events.push(InputEvent::new(EventType::KEY.0, m.0, 1));
+                            self.pressed_keys.insert(m.0);
+                        }
                         events.push(InputEvent::new(EventType::KEY.0, code.0, 1));
+                        self.pressed_keys.insert(code.0);
                         let _ = dev.emit(&events);
                         return;
                     }
@@ -461,11 +480,27 @@ impl PlatformInput {
                             mods.push(KeyCode::KEY_LEFTSHIFT);
                         }
                         let mut events = vec![InputEvent::new(EventType::KEY.0, code.0, 0)];
+                        self.pressed_keys.remove(&code.0);
                         for m in mods.iter().rev() {
                             events.push(InputEvent::new(EventType::KEY.0, m.0, 0));
+                            self.pressed_keys.remove(&m.0);
                         }
                         let _ = dev.emit(&events);
                     }
+                }
+            }
+            InputCmd::ReleaseAll => {
+                if self.pressed_keys.is_empty() {
+                    return;
+                }
+                let codes: Vec<u16> = self.pressed_keys.drain().collect();
+                tracing::warn!("Releasing stuck uinput keys/buttons on disconnect: {codes:?}");
+                if let Some(dev) = self.dev.as_mut() {
+                    let events: Vec<InputEvent> = codes
+                        .into_iter()
+                        .map(|c| InputEvent::new(EventType::KEY.0, c, 0))
+                        .collect();
+                    let _ = dev.emit(&events);
                 }
             }
             InputCmd::KeyPress { key, modifiers } => {
@@ -924,6 +959,17 @@ impl PlatformInput {
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
                         .status();
+                }
+                InputCmd::ReleaseAll => {
+                    use windows::Win32::UI::Input::KeyboardAndMouse::{
+                        VK_CONTROL, VK_LWIN, VK_MENU, VK_SHIFT,
+                    };
+                    for vk in [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN] {
+                        keybd_event(vk.0 as u8, 0, KEYEVENTF_KEYUP, 0);
+                    }
+                    mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+                    mouse_event(MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0);
+                    mouse_event(MOUSEEVENTF_MIDDLEUP, 0, 0, 0, 0);
                 }
             }
         }

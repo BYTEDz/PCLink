@@ -1,5 +1,6 @@
 pub mod applications;
 pub mod auth;
+pub mod control_api;
 pub mod devices;
 pub mod discovery;
 pub mod file_extras;
@@ -14,5 +15,6 @@ pub mod streaming;
 pub mod system;
 pub mod transfers;
 pub mod utils;
+pub mod web_ui;
 pub mod ws_mobile;
 pub mod ws_ui;

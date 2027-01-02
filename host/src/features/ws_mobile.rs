@@ -177,6 +177,7 @@ async fn handle_mobile_socket(
         }
     }
 
+    state.input.release_all();
     drop(guard);
     state
         .ws_hub

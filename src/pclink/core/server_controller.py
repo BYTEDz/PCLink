@@ -475,11 +475,12 @@ class ServerController:
         self.main_server_error = None
         self.main_server_traceback = None
 
-        control_app = create_control_api(self, self.shutdown)
-        self.control_api_thread = threading.Thread(
-            target=self._run_control_server, args=(control_app,), daemon=True
-        )
-        self.control_api_thread.start()
+        if os.environ.get("PCLINK_HOST_MANAGED") != "1":
+            control_app = create_control_api(self, self.shutdown)
+            self.control_api_thread = threading.Thread(
+                target=self._run_control_server, args=(control_app,), daemon=True
+            )
+            self.control_api_thread.start()
 
         self.main_api_thread = threading.Thread(
             target=self._run_main_server, daemon=True, name="pclink-main-api"

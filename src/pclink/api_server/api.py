@@ -96,7 +96,8 @@ def create_api_app(controller_instance, connected_devices: Dict) -> FastAPI:
             asyncio.create_task(
                 broadcast_updates_task(mobile_manager, ui_manager, app.state)
             )
-        asyncio.create_task(prewarm_web_cache())
+        if not host_managed:
+            asyncio.create_task(prewarm_web_cache())
 
         # Reset extension crash counter
         app.state.extension_manager.mark_startup_success()
@@ -378,13 +379,14 @@ def create_api_app(controller_instance, connected_devices: Dict) -> FastAPI:
         app.include_router(desktop_streaming_router)
     app.include_router(ai_router)
 
-    try:
-        from ..web_ui.router import create_web_ui_router
+    if not host_managed:
+        try:
+            from ..web_ui.router import create_web_ui_router
 
-        web_ui_router = create_web_ui_router(app)
-        app.include_router(web_ui_router, prefix="/ui")
-    except Exception as e:
-        log.warning(f"Web UI failed to load: {e}")
+            web_ui_router = create_web_ui_router(app)
+            app.include_router(web_ui_router, prefix="/ui")
+        except Exception as e:
+            log.warning(f"Web UI failed to load: {e}")
 
     app.include_router(mgmt_router, prefix="/api/extensions", dependencies=MOBILE_API)
     app.include_router(runtime_router, prefix="/extensions", dependencies=MOBILE_API)

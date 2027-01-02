@@ -33,6 +33,8 @@ async fn main() {
     features::discovery::spawn_discovery(state.clone());
     features::ws_ui::spawn_python_ui_bridge(state.clone());
     features::system::spawn_telemetry_broadcaster(state.clone());
+    features::control_api::spawn_control_api(state.clone());
+    features::web_ui::spawn_prewarm_cache(state.clone());
 
     // Wait briefly for existing cert/key files on first boot
     for _ in 0..30 {
@@ -43,6 +45,19 @@ async fn main() {
     }
 
     let app = Router::new()
+        .route("/", get(features::web_ui::redirect_root))
+        .route("/ui", get(features::web_ui::serve_web_ui))
+        .route("/ui/", get(features::web_ui::serve_web_ui))
+        .route("/ui/auth", get(features::web_ui::serve_auth_page))
+        .route(
+            "/ui/cache/:filename",
+            get(features::web_ui::serve_cached_asset),
+        )
+        .route(
+            "/ui/static/*path",
+            get(features::web_ui::serve_static_file),
+        )
+        .route("/ui/assets/*path", get(features::web_ui::serve_asset_file))
         .route("/_host/health", get(gateway::proxy::host_health))
         .route("/_host/restart", post(gateway::proxy::host_restart))
         .route("/logs", get(core::logging::get_server_logs))

@@ -1199,6 +1199,7 @@ pub async fn stop_desktop_streaming(
         .unwrap_or(false);
 
     if stop_all {
+        state.input.release_all();
         state.streaming.stop_engine().await;
         return Json(serde_json::json!({ "success": true, "stopped_all": true }));
     }
@@ -1224,6 +1225,7 @@ pub async fn stop_desktop_streaming(
             }))
             .await;
     } else {
+        state.input.release_all();
         state.streaming.stop_engine().await;
     }
 
@@ -1231,6 +1233,7 @@ pub async fn stop_desktop_streaming(
 }
 
 pub async fn stop_all_desktop_streaming(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    state.input.release_all();
     state.streaming.stop_engine().await;
     Json(serde_json::json!({ "success": true, "stopped_all": true }))
 }
@@ -1521,6 +1524,7 @@ async fn handle_streaming_socket(
         }
     }
 
+    state.input.release_all();
     let remaining_hosts = {
         let mut inner = state.streaming.inner.lock().await;
         inner.subscribers.remove(&sub_id);
@@ -1639,9 +1643,9 @@ fn process_input_event(state: &AppState, data: &Value) {
 
     if let Some(key) = data.get("key").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
         match action {
+            "down" => state.input.key_down(key, modifiers),
             "up" => state.input.key_up(key, modifiers),
-            "click" | "press" => state.input.press_key(key, modifiers),
-            _ => state.input.key_down(key, modifiers),
+            _ => state.input.press_key(key, modifiers),
         }
     } else if let Some(text) = data.get("text").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
         state.input.type_text(text);
