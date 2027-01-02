@@ -1,8 +1,10 @@
+pub mod applications;
 pub mod auth;
 pub mod devices;
 pub mod discovery;
 pub mod file_extras;
 pub mod files;
+pub mod macros;
 pub mod media;
 pub mod pairing;
 pub mod settings;

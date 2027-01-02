@@ -494,7 +494,10 @@ pub fn spawn_telemetry_broadcaster(state: Arc<AppState>) {
     });
 }
 
-fn execute_power_command(command: &str, hybrid: bool) -> Result<(), (StatusCode, String)> {
+pub(crate) fn execute_power_command(
+    command: &str,
+    hybrid: bool,
+) -> Result<(), (StatusCode, String)> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;

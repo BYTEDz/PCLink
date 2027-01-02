@@ -353,21 +353,22 @@ def create_api_app(controller_instance, connected_devices: Dict) -> FastAPI:
         input_router, prefix="/input", tags=["Input"], dependencies=MOBILE_API
     )
     app.include_router(create_terminal_router(), prefix="/terminal", tags=["Terminal"])
-    app.include_router(
-        macro_router, prefix="/macro", tags=["Macros"], dependencies=MOBILE_API
-    )
-    app.include_router(
-        applications_router,
-        prefix="/applications",
-        tags=["Apps"],
-        dependencies=MOBILE_API,
-    )
-    app.include_router(
-        applications_router,
-        prefix="/api/applications",
-        tags=["Apps"],
-        dependencies=MOBILE_API,
-    )
+    if not host_managed:
+        app.include_router(
+            macro_router, prefix="/macro", tags=["Macros"], dependencies=MOBILE_API
+        )
+        app.include_router(
+            applications_router,
+            prefix="/applications",
+            tags=["Apps"],
+            dependencies=MOBILE_API,
+        )
+        app.include_router(
+            applications_router,
+            prefix="/api/applications",
+            tags=["Apps"],
+            dependencies=MOBILE_API,
+        )
 
     from .routers.desktop_streaming import router as desktop_streaming_router
     from .routers.ai import router as ai_router

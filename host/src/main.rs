@@ -84,6 +84,61 @@ async fn main() {
         .route("/utils/clipboard", get(features::utils::get_clipboard))
         .route("/utils/clipboard", post(features::utils::set_clipboard))
         .route("/utils/screenshot", get(features::utils::get_screenshot))
+        .route(
+            "/applications",
+            get(features::applications::get_applications),
+        )
+        .route(
+            "/applications/",
+            get(features::applications::get_applications),
+        )
+        .route(
+            "/applications/launch",
+            post(features::applications::launch_application),
+        )
+        .route(
+            "/applications/icon",
+            get(features::applications::get_application_icon),
+        )
+        .route(
+            "/applications/icon/",
+            get(features::applications::get_application_icon),
+        )
+        .route(
+            "/api/applications",
+            get(features::applications::get_applications),
+        )
+        .route(
+            "/api/applications/",
+            get(features::applications::get_applications),
+        )
+        .route(
+            "/api/applications/launch",
+            post(features::applications::launch_application),
+        )
+        .route(
+            "/api/applications/icon",
+            get(features::applications::get_application_icon),
+        )
+        .route(
+            "/api/applications/icon/",
+            get(features::applications::get_application_icon),
+        )
+        .route("/macro", get(features::macros::get_macros))
+        .route("/macro/", get(features::macros::get_macros))
+        .route("/macro", post(features::macros::save_macro))
+        .route("/macro/", post(features::macros::save_macro))
+        .route(
+            "/macro/available-actions",
+            get(features::macros::get_available_actions),
+        )
+        .route("/macro/execute", post(features::macros::execute_macro))
+        .route("/macro/:macro_id", delete(features::macros::delete_macro))
+        .route("/macro/:macro_id/run", post(features::macros::run_macro))
+        .route(
+            "/macro/:macro_id/duplicate",
+            post(features::macros::duplicate_macro),
+        )
         .route("/ws/ui", get(features::ws_ui::ws_ui_handler))
         .route(
             "/pairing/request",

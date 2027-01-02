@@ -3,7 +3,9 @@ use crate::core::config_store::ConfigStore;
 use crate::core::device_store::DeviceStore;
 use crate::core::e2ee::E2eeCipher;
 use crate::core::ws_hub::WsHub;
+use crate::features::applications::AppCatalog;
 use crate::features::auth::WebAuthStore;
+use crate::features::macros::MacroStore;
 use crate::features::media::MediaState;
 use crate::features::pairing::PairingStore;
 use crate::features::shares::ShareStore;
@@ -41,6 +43,8 @@ pub struct AppState {
     pub system: SystemMonitor,
     pub media: MediaState,
     pub utils: UtilityState,
+    pub apps: AppCatalog,
+    pub macros: MacroStore,
     pub started_at: Instant,
     pub health: RwLock<HealthSnapshot>,
     pub restart_notify: Notify,
@@ -66,6 +70,8 @@ impl AppState {
         let system = SystemMonitor::new();
         let media = MediaState::new();
         let utils = UtilityState::new();
+        let apps = AppCatalog::new(&config.app_data_dir);
+        let macros = MacroStore::new(&config.app_data_dir);
 
         let health = HealthSnapshot {
             python_healthy: false,
@@ -91,6 +97,8 @@ impl AppState {
             system,
             media,
             utils,
+            apps,
+            macros,
             started_at: Instant::now(),
             health: RwLock::new(health),
             restart_notify: Notify::new(),

@@ -370,7 +370,7 @@ fn is_wayland() -> bool {
         .unwrap_or(false)
 }
 
-fn spawn_detached(command: &str) {
+pub(crate) fn spawn_detached(command: &str) {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;

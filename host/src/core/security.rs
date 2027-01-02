@@ -39,6 +39,7 @@ const SERVICE_PERMISSION_MAP: &[(&str, &str)] = &[
     ("/terminal", "terminal"),
     ("/macro", "macros"),
     ("/applications", "apps"),
+    ("/api/applications", "apps"),
     ("/utils/clipboard", "input"),
     ("/utils/screenshot", "screenshot"),
     ("/utils/command", "terminal"),

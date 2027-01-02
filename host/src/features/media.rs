@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MEDIA_CACHE_TTL: Duration = Duration::from_secs(1);
 const STICKY_PAUSE_TTL: Duration = Duration::from_secs(5);
+const COMMAND_LOCK_TTL: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Serialize)]
 pub struct MediaSnapshot {
@@ -52,6 +53,8 @@ struct MediaCache {
     data: MediaSnapshot,
     last_valid: Option<MediaSnapshot>,
     last_valid_at: Option<Instant>,
+    command_lock_target: Option<String>,
+    command_lock_until: Option<Instant>,
 }
 
 pub struct MediaState {
@@ -60,6 +63,8 @@ pub struct MediaState {
     uinput: Mutex<Option<evdev::uinput::VirtualDevice>>,
     #[cfg(target_os = "linux")]
     last_mpris_pos: Mutex<Option<(String, i64, Instant, String)>>,
+    #[cfg(target_os = "linux")]
+    last_active_bus: Mutex<Option<String>>,
 }
 
 impl MediaState {
@@ -70,11 +75,30 @@ impl MediaState {
                 data: MediaSnapshot::default(),
                 last_valid: None,
                 last_valid_at: None,
+                command_lock_target: None,
+                command_lock_until: None,
             }),
             #[cfg(target_os = "linux")]
             uinput: Mutex::new(None),
             #[cfg(target_os = "linux")]
             last_mpris_pos: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            last_active_bus: Mutex::new(None),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn active_lock_target(&self) -> Option<String> {
+        let mut cache = self.cache.lock().unwrap();
+        if cache
+            .command_lock_until
+            .is_some_and(|until| Instant::now() < until)
+        {
+            cache.command_lock_target.clone()
+        } else {
+            cache.command_lock_target = None;
+            cache.command_lock_until = None;
+            None
         }
     }
 
@@ -136,6 +160,14 @@ impl MediaState {
                 .is_some_and(|t| t.elapsed() < MEDIA_CACHE_TTL)
             {
                 let mut snap = cache.data.clone();
+                if cache
+                    .command_lock_until
+                    .is_some_and(|until| Instant::now() < until)
+                {
+                    if let Some(ref target) = cache.command_lock_target {
+                        snap.status = target.clone();
+                    }
+                }
                 snap.server_timestamp = unix_now();
                 return snap;
             }
@@ -146,21 +178,33 @@ impl MediaState {
             || fresh.title.as_deref().unwrap_or("").is_empty()
             || fresh.title.as_deref() == Some("Nothing Playing");
 
+        let now = Instant::now();
         let mut cache = self.cache.lock().unwrap();
+        let lock_target = if cache.command_lock_until.is_some_and(|until| now < until) {
+            cache.command_lock_target.clone()
+        } else {
+            cache.command_lock_target = None;
+            cache.command_lock_until = None;
+            None
+        };
+
         if is_empty {
             if let (Some(prev), Some(at)) = (&cache.last_valid, cache.last_valid_at) {
-                if at.elapsed() < STICKY_PAUSE_TTL {
+                if at.elapsed() < STICKY_PAUSE_TTL || lock_target.is_some() {
                     fresh = prev.clone();
-                    fresh.status = "paused".to_string();
+                    fresh.status = lock_target.unwrap_or_else(|| "paused".to_string());
                 }
             }
         } else {
+            if let Some(target) = lock_target {
+                fresh.status = target;
+            }
             cache.last_valid = Some(fresh.clone());
-            cache.last_valid_at = Some(Instant::now());
+            cache.last_valid_at = Some(now);
         }
         fresh.server_timestamp = unix_now();
         cache.data = fresh.clone();
-        cache.last_fetch = Some(Instant::now());
+        cache.last_fetch = Some(now);
         fresh
     }
 
@@ -168,18 +212,53 @@ impl MediaState {
         if !matches!(action, "play_pause" | "toggle_play" | "play" | "pause") {
             return;
         }
-        let mut cache = self.cache.lock().unwrap();
-        if let Some(ref mut valid) = cache.last_valid {
-            valid.status = if valid.status == "playing" {
-                "paused".to_string()
+        let now = Instant::now();
+        let target = {
+            let mut cache = self.cache.lock().unwrap();
+            let base_status = cache
+                .command_lock_target
+                .as_deref()
+                .filter(|_| cache.command_lock_until.is_some_and(|until| now < until))
+                .or_else(|| cache.last_valid.as_ref().map(|v| v.status.as_str()))
+                .unwrap_or(cache.data.status.as_str());
+
+            let next = match action {
+                "play" => "playing",
+                "pause" => "paused",
+                _ => {
+                    if base_status == "playing" {
+                        "paused"
+                    } else {
+                        "playing"
+                    }
+                }
+            }
+            .to_string();
+
+            cache.command_lock_target = Some(next.clone());
+            cache.command_lock_until = Some(now + COMMAND_LOCK_TTL);
+
+            if let Some(ref mut valid) = cache.last_valid {
+                valid.status = next.clone();
+                valid.server_timestamp = unix_now();
+                cache.data = valid.clone();
+                cache.last_fetch = Some(now);
+                cache.last_valid_at = Some(now);
             } else {
-                "playing".to_string()
-            };
-            valid.server_timestamp = unix_now();
-            cache.data = valid.clone();
-            cache.last_fetch = Some(Instant::now());
-            cache.last_valid_at = Some(Instant::now());
+                cache.data.status = next.clone();
+                cache.data.server_timestamp = unix_now();
+                cache.last_fetch = Some(now);
+            }
+            next
+        };
+
+        #[cfg(target_os = "linux")]
+        if let Some(entry) = self.last_mpris_pos.lock().unwrap().as_mut() {
+            entry.2 = now;
+            entry.3 = target;
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = target;
     }
 }
 
@@ -234,7 +313,7 @@ pub async fn seek_media_position(
 ) -> impl IntoResponse {
     let pos = payload.position_sec.max(0);
     let snap = tokio::task::spawn_blocking(move || {
-        let _ = execute_media_seek(pos);
+        let _ = execute_media_seek(&state.media, pos);
         state.media.current_info()
     })
     .await
@@ -358,8 +437,8 @@ fn probe_os_media(media: &MediaState) -> MediaSnapshot {
         }
     }
 
-    let mut paused_fallback: Option<MediaSnapshot> = None;
-    for bus in list_mpris_players() {
+    let mut paused_fallback: Option<(String, MediaSnapshot)> = None;
+    for bus in prioritized_mpris_players(media) {
         let Some(raw) = run_stdout(
             "gdbus",
             &[
@@ -377,7 +456,24 @@ fn probe_os_media(media: &MediaState) -> MediaSnapshot {
             continue;
         };
 
-        let position_us = extract_gvariant_int(&raw, "'Position': <");
+        let position_us = extract_gvariant_int(&raw, "'Position': <").or_else(|| {
+            run_stdout(
+                "gdbus",
+                &[
+                    "call",
+                    "--session",
+                    "--dest",
+                    &bus,
+                    "--object-path",
+                    "/org/mpris/MediaPlayer2",
+                    "--method",
+                    "org.freedesktop.DBus.Properties.Get",
+                    "org.mpris.MediaPlayer2.Player",
+                    "Position",
+                ],
+            )
+            .and_then(|s| extract_gvariant_int(&s, "<"))
+        });
         let explicit_status = extract_gvariant_field(&raw, "PlaybackStatus")
             .or_else(|| {
                 run_stdout(
@@ -499,16 +595,19 @@ fn probe_os_media(media: &MediaState) -> MediaSnapshot {
             source_app: Some(source_app),
         };
         if status == "playing" {
+            *media.last_active_bus.lock().unwrap() = Some(bus);
             return snap;
         }
         if paused_fallback.is_none() {
-            paused_fallback = Some(snap);
+            paused_fallback = Some((bus, snap));
         }
     }
-    if let Some(snap) = paused_fallback {
+    if let Some((bus, snap)) = paused_fallback {
+        *media.last_active_bus.lock().unwrap() = Some(bus);
         return snap;
     }
 
+    *media.last_active_bus.lock().unwrap() = None;
     MediaSnapshot::default()
 }
 
@@ -518,7 +617,7 @@ fn probe_os_media(_media: &MediaState) -> MediaSnapshot {
 }
 
 #[cfg(target_os = "windows")]
-fn execute_media_command(_media: &MediaState, action: &str) -> Result<(), String> {
+pub(crate) fn execute_media_command(_media: &MediaState, action: &str) -> Result<(), String> {
     use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager as MediaManager;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         keybd_event, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VK_LEFT, VK_MEDIA_NEXT_TRACK,
@@ -564,7 +663,33 @@ fn execute_media_command(_media: &MediaState, action: &str) -> Result<(), String
 }
 
 #[cfg(target_os = "linux")]
-fn execute_media_command(media: &MediaState, action: &str) -> Result<(), String> {
+pub(crate) fn execute_media_command(media: &MediaState, action: &str) -> Result<(), String> {
+    let buses = prioritized_mpris_players(media);
+    let has_active_bus = media
+        .last_active_bus
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|active| buses.first() == Some(active));
+
+    let mpris_call: Option<(&str, &[&str])> = match action {
+        "play_pause" => Some(("org.mpris.MediaPlayer2.Player.PlayPause", &[])),
+        "next" => Some(("org.mpris.MediaPlayer2.Player.Next", &[])),
+        "previous" => Some(("org.mpris.MediaPlayer2.Player.Previous", &[])),
+        "stop" => Some(("org.mpris.MediaPlayer2.Player.Stop", &[])),
+        "seek_fwd" => Some(("org.mpris.MediaPlayer2.Player.Seek", &["int64:10000000"])),
+        "seek_bwd" => Some(("org.mpris.MediaPlayer2.Player.Seek", &["int64:-10000000"])),
+        _ => None,
+    };
+
+    if has_active_bus {
+        if let (Some((method, extra)), Some(active)) = (mpris_call, buses.first()) {
+            if send_mpris_method(active, method, extra) {
+                return Ok(());
+            }
+        }
+    }
+
     let playerctl_args: Option<&[&str]> = match action {
         "play_pause" => Some(&["-a", "play-pause"]),
         "next" => Some(&["-a", "next"]),
@@ -587,60 +712,10 @@ fn execute_media_command(media: &MediaState, action: &str) -> Result<(), String>
         }
     }
 
-    if let Some(mpris_method) = match action {
-        "play_pause" => Some("org.mpris.MediaPlayer2.Player.PlayPause"),
-        "next" => Some("org.mpris.MediaPlayer2.Player.Next"),
-        "previous" => Some("org.mpris.MediaPlayer2.Player.Previous"),
-        "stop" => Some("org.mpris.MediaPlayer2.Player.Stop"),
-        _ => None,
-    } {
+    if let Some((method, extra)) = mpris_call {
         let mut hit = false;
-        for bus in list_mpris_players() {
-            if Command::new("dbus-send")
-                .args([
-                    "--session",
-                    &format!("--dest={bus}"),
-                    "--type=method_call",
-                    "/org/mpris/MediaPlayer2",
-                    mpris_method,
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-            {
-                hit = true;
-            }
-        }
-        if hit {
-            return Ok(());
-        }
-    }
-
-    if matches!(action, "seek_fwd" | "seek_bwd") {
-        let offset = if action == "seek_fwd" {
-            "int64:10000000"
-        } else {
-            "int64:-10000000"
-        };
-        let mut hit = false;
-        for bus in list_mpris_players() {
-            if Command::new("dbus-send")
-                .args([
-                    "--session",
-                    &format!("--dest={bus}"),
-                    "--type=method_call",
-                    "/org/mpris/MediaPlayer2",
-                    "org.mpris.MediaPlayer2.Player.Seek",
-                    offset,
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-            {
+        for bus in &buses {
+            if send_mpris_method(bus, method, extra) {
                 hit = true;
             }
         }
@@ -688,7 +763,7 @@ fn execute_media_command(media: &MediaState, action: &str) -> Result<(), String>
 }
 
 #[cfg(target_os = "macos")]
-fn execute_media_command(_media: &MediaState, action: &str) -> Result<(), String> {
+pub(crate) fn execute_media_command(_media: &MediaState, action: &str) -> Result<(), String> {
     let script = match action {
         "play_pause" => Some("tell application \"System Events\" to key code 16 using {option down}"),
         "next" => Some("tell application \"System Events\" to key code 17 using {option down}"),
@@ -702,7 +777,7 @@ fn execute_media_command(_media: &MediaState, action: &str) -> Result<(), String
 }
 
 #[cfg(target_os = "windows")]
-fn execute_media_seek(position_sec: i64) -> Result<(), String> {
+fn execute_media_seek(_media: &MediaState, position_sec: i64) -> Result<(), String> {
     use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager as MediaManager;
     if let Ok(mgr) = MediaManager::RequestAsync().and_then(|op| op.get()) {
         if let Ok(session) = mgr.GetCurrentSession() {
@@ -715,7 +790,52 @@ fn execute_media_seek(position_sec: i64) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
-fn execute_media_seek(position_sec: i64) -> Result<(), String> {
+fn execute_media_seek(media: &MediaState, position_sec: i64) -> Result<(), String> {
+    let buses = prioritized_mpris_players(media);
+    let has_active_bus = media
+        .last_active_bus
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|active| buses.first() == Some(active));
+    let pos_us = position_sec.saturating_mul(1_000_000);
+
+    let send_seek = |bus: &str| -> bool {
+        let track_id = run_stdout(
+            "gdbus",
+            &[
+                "call",
+                "--session",
+                "--dest",
+                bus,
+                "--object-path",
+                "/org/mpris/MediaPlayer2",
+                "--method",
+                "org.freedesktop.DBus.Properties.Get",
+                "org.mpris.MediaPlayer2.Player",
+                "Metadata",
+            ],
+        )
+        .and_then(|raw| {
+            extract_gvariant_str(&raw, "'mpris:trackid': <objectpath '")
+                .or_else(|| extract_gvariant_str(&raw, "'mpris:trackid': <'"))
+        })
+        .unwrap_or_else(|| "/org/mpris/MediaPlayer2/TrackList/NoTrack".to_string());
+        send_mpris_method(
+            bus,
+            "org.mpris.MediaPlayer2.Player.SetPosition",
+            &[&format!("objpath:{track_id}"), &format!("int64:{pos_us}")],
+        )
+    };
+
+    if has_active_bus {
+        if let Some(active) = buses.first() {
+            if send_seek(active) {
+                return Ok(());
+            }
+        }
+    }
+
     if Command::new("playerctl")
         .args(["-a", "position", &position_sec.to_string()])
         .stdin(Stdio::null())
@@ -726,60 +846,14 @@ fn execute_media_seek(position_sec: i64) -> Result<(), String> {
     {
         return Ok(());
     }
-    let pos_us = position_sec.saturating_mul(1_000_000);
-    for bus in list_mpris_players() {
-        let track_id = run_stdout(
-            "gdbus",
-            &[
-                "call",
-                "--session",
-                "--dest",
-                &bus,
-                "--object-path",
-                "/org/mpris/MediaPlayer2",
-                "--method",
-                "org.freedesktop.DBus.Properties.Get",
-                "org.mpris.MediaPlayer2.Player",
-                "Metadata",
-            ],
-        )
-        .and_then(|raw| extract_gvariant_str(&raw, "'mpris:trackid': <objectpath '"))
-        .or_else(|| {
-            run_stdout(
-                "gdbus",
-                &[
-                    "call",
-                    "--session",
-                    "--dest",
-                    &bus,
-                    "--object-path",
-                    "/org/mpris/MediaPlayer2",
-                    "--method",
-                    "org.freedesktop.DBus.Properties.Get",
-                    "org.mpris.MediaPlayer2.Player",
-                    "Metadata",
-                ],
-            )
-            .and_then(|raw| extract_gvariant_str(&raw, "'mpris:trackid': <'"))
-        })
-        .unwrap_or_else(|| "/org/mpris/MediaPlayer2/TrackList/NoTrack".to_string());
-        let _ = Command::new("dbus-send")
-            .args([
-                "--session",
-                &format!("--dest={bus}"),
-                "--type=method_call",
-                "/org/mpris/MediaPlayer2",
-                "org.mpris.MediaPlayer2.Player.SetPosition",
-                &format!("objpath:{track_id}"),
-                &format!("int64:{pos_us}"),
-            ])
-            .status();
+    for bus in &buses {
+        let _ = send_seek(bus);
     }
     Ok(())
 }
 
 #[cfg(target_os = "macos")]
-fn execute_media_seek(_position_sec: i64) -> Result<(), String> {
+fn execute_media_seek(_media: &MediaState, _position_sec: i64) -> Result<(), String> {
     Ok(())
 }
 
@@ -812,7 +886,7 @@ fn probe_volume() -> Result<(i32, bool), String> {
 }
 
 #[cfg(target_os = "windows")]
-fn apply_volume(level: i32) -> Result<(), String> {
+pub(crate) fn apply_volume(level: i32) -> Result<(), String> {
     use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
     use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
     use windows::Win32::System::Com::{
@@ -853,7 +927,7 @@ fn probe_volume() -> Result<(i32, bool), String> {
 }
 
 #[cfg(target_os = "macos")]
-fn apply_volume(level: i32) -> Result<(), String> {
+pub(crate) fn apply_volume(level: i32) -> Result<(), String> {
     if level == 0 {
         Command::new("osascript")
             .args(["-e", "set volume output muted true"])
@@ -901,7 +975,7 @@ fn probe_volume() -> Result<(i32, bool), String> {
 }
 
 #[cfg(target_os = "linux")]
-fn apply_volume(level: i32) -> Result<(), String> {
+pub(crate) fn apply_volume(level: i32) -> Result<(), String> {
     if Command::new("pactl")
         .args([
             "set-sink-mute",
@@ -1006,9 +1080,51 @@ fn extract_gvariant_str(haystack: &str, marker: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
+fn prioritized_mpris_players(media: &MediaState) -> Vec<String> {
+    let mut buses = list_mpris_players();
+    if let Some(active) = media.last_active_bus.lock().unwrap().clone() {
+        if let Some(pos) = buses.iter().position(|b| b == &active) {
+            let b = buses.remove(pos);
+            buses.insert(0, b);
+        }
+    }
+    buses
+}
+
+#[cfg(target_os = "linux")]
+fn send_mpris_method(bus: &str, method: &str, extra_args: &[&str]) -> bool {
+    Command::new("dbus-send")
+        .args([
+            "--session",
+            &format!("--dest={bus}"),
+            "--type=method_call",
+            "/org/mpris/MediaPlayer2",
+            method,
+        ])
+        .args(extra_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(target_os = "linux")]
 fn infer_status_from_position(media: &MediaState, bus: &str, pos_us: i64) -> String {
+    let lock_target = media.active_lock_target();
+    let active_bus = media.last_active_bus.lock().unwrap().clone();
+    let lock_applies =
+        lock_target.is_some() && (active_bus.is_none() || active_bus.as_deref() == Some(bus));
+
     let mut guard = media.last_mpris_pos.lock().unwrap();
     let now = Instant::now();
+
+    if lock_applies {
+        let locked = lock_target.unwrap();
+        *guard = Some((bus.to_string(), pos_us, now, locked.clone()));
+        return locked;
+    }
+
     let status = match guard.as_ref() {
         Some((prev_bus, prev_pos, moved_at, prev_status)) if prev_bus == bus => {
             if pos_us != *prev_pos {
