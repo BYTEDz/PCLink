@@ -256,6 +256,39 @@ impl ConfigStore {
             .to_string()
     }
 
+    pub fn get_bool(&self, key: &str, default: bool) -> bool {
+        let mut cache = self.cache.lock().unwrap();
+        self.sync_locked(&mut cache);
+        cache
+            .raw
+            .get(key)
+            .and_then(|v| v.as_bool())
+            .unwrap_or(default)
+    }
+
+    pub fn get_u64(&self, key: &str, default: u64) -> u64 {
+        let mut cache = self.cache.lock().unwrap();
+        self.sync_locked(&mut cache);
+        cache
+            .raw
+            .get(key)
+            .and_then(|v| v.as_u64())
+            .unwrap_or(default)
+    }
+
+    pub fn get_value(&self, key: &str) -> Option<Value> {
+        let mut cache = self.cache.lock().unwrap();
+        self.sync_locked(&mut cache);
+        cache.raw.get(key).cloned()
+    }
+
+    pub fn set_value(&self, key: &str, value: Value) -> Result<(), String> {
+        let mut cache = self.cache.lock().unwrap();
+        self.sync_locked(&mut cache);
+        cache.raw.insert(key.to_string(), value);
+        self.write_locked(&mut cache)
+    }
+
     pub fn set_service_enabled(
         &self,
         name: &str,

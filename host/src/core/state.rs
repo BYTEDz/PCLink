@@ -9,6 +9,7 @@ use crate::features::input::InputEngine;
 use crate::features::macros::MacroStore;
 use crate::features::media::MediaState;
 use crate::features::pairing::PairingStore;
+use crate::features::server::ServerMeta;
 use crate::features::shares::ShareStore;
 use crate::features::streaming::StreamingManager;
 use crate::features::system::SystemMonitor;
@@ -49,6 +50,7 @@ pub struct AppState {
     pub macros: MacroStore,
     pub input: InputEngine,
     pub streaming: StreamingManager,
+    pub server_meta: ServerMeta,
     pub started_at: Instant,
     pub health: RwLock<HealthSnapshot>,
     pub restart_notify: Notify,
@@ -78,6 +80,7 @@ impl AppState {
         let macros = MacroStore::new(&config.app_data_dir);
         let input = InputEngine::new();
         let streaming = StreamingManager::new(&config.app_data_dir);
+        let server_meta = ServerMeta::new();
 
         let health = HealthSnapshot {
             python_healthy: false,
@@ -107,6 +110,7 @@ impl AppState {
             macros,
             input,
             streaming,
+            server_meta,
             started_at: Instant::now(),
             health: RwLock::new(health),
             restart_notify: Notify::new(),

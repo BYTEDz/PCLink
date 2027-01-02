@@ -414,10 +414,14 @@ impl StreamingManager {
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        tracing::warn!("FERRUMCAST [ERR]: {trimmed}");
-                        *err_slot.lock().await = Some(trimmed.to_string());
+                    let clean = strip_ansi(line.trim());
+                    if !clean.is_empty() {
+                        if clean.contains(" ERROR ") || clean.contains("WARN ") {
+                            tracing::warn!("FERRUMCAST: {clean}");
+                        } else {
+                            tracing::info!("FERRUMCAST: {clean}");
+                        }
+                        *err_slot.lock().await = Some(clean);
                     }
                 }
             });
@@ -1854,6 +1858,24 @@ fn camel_to_snake(s: &str) -> String {
         out.push(ch.to_ascii_lowercase());
     }
     out
+}
+
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for next in chars.by_ref() {
+                if next.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out.trim().to_string()
 }
 
 fn normalize_json_keys_snake(val: Value) -> Value {

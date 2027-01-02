@@ -177,6 +177,35 @@ impl WebAuthStore {
         inner.config.setup_completed
     }
 
+    pub fn setup_password(&self, password: &str) -> Result<(), &'static str> {
+        if password.len() < 8 {
+            return Err("Password must be at least 8 characters");
+        }
+        let mut inner = self.inner.lock().unwrap();
+        self.sync_from_disk(&mut inner);
+        if inner.config.setup_completed {
+            return Err("Setup already completed");
+        }
+        let salt = generate_hex_token(32);
+        let password_hash = hash_password(password, &salt);
+        inner.config = AuthConfigDisk {
+            setup_completed: true,
+            password_hash: Some(password_hash),
+            salt: Some(salt),
+            created_at: Some(unix_now()),
+        };
+        if let Some(parent) = self.auth_file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let serialized = serde_json::to_string_pretty(&inner.config)
+            .map_err(|_| "Failed serializing auth config")?;
+        std::fs::write(&self.auth_file, serialized).map_err(|_| "Failed saving auth config")?;
+        inner.mtime = std::fs::metadata(&self.auth_file)
+            .and_then(|m| m.modified())
+            .ok();
+        Ok(())
+    }
+
     pub fn session_info(&self) -> serde_json::Value {
         let now = unix_now();
         let mut inner = self.inner.lock().unwrap();
@@ -195,6 +224,25 @@ impl WebAuthStore {
 #[derive(Deserialize)]
 pub struct LoginPayload {
     password: String,
+}
+
+#[derive(Deserialize)]
+pub struct SetupPasswordPayload {
+    password: String,
+}
+
+pub async fn auth_setup(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<SetupPasswordPayload>,
+) -> Response {
+    match state.web_auth.setup_password(&payload.password) {
+        Ok(()) => Json(serde_json::json!({
+            "status": "success",
+            "message": "Password setup completed",
+        }))
+        .into_response(),
+        Err(msg) => error_response(StatusCode::BAD_REQUEST, msg, None),
+    }
 }
 
 #[derive(Deserialize)]

@@ -9,6 +9,7 @@ pub mod input;
 pub mod macros;
 pub mod media;
 pub mod pairing;
+pub mod server;
 pub mod settings;
 pub mod shares;
 pub mod streaming;

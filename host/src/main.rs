@@ -63,6 +63,17 @@ async fn main() {
         .route("/logs", get(core::logging::get_server_logs))
         .route("/logs/clear", post(core::logging::clear_server_logs))
         .route("/heartbeat", get(features::files::native_heartbeat))
+        .route("/status", get(features::server::server_status))
+        .route("/qr-payload", get(features::server::get_qr_payload))
+        .route("/announce", post(features::server::announce_device))
+        .route("/settings/load", get(features::server::load_server_settings))
+        .route(
+            "/settings/save",
+            post(features::server::save_server_settings),
+        )
+        .route("/open-data-dir", post(features::server::open_data_dir))
+        .route("/updates/check", get(features::server::check_for_updates))
+        .route("/auth/setup", post(features::auth::auth_setup))
         .route("/info/system", get(features::system::get_system_info))
         .route("/info/disks", get(features::system::get_disks_info))
         .route(
