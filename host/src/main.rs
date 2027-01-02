@@ -15,14 +15,8 @@ use tracing::{error, info, warn};
 async fn main() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "pclink_host=info".into()),
-        )
-        .init();
-
     let cfg = core::config::HostConfig::load();
+    core::logging::init_logging(&cfg.app_data_dir);
     info!(
         "Starting pclink-host on 0.0.0.0:{} (upstream 127.0.0.1:{})",
         cfg.public_port, cfg.internal_port
@@ -51,6 +45,8 @@ async fn main() {
     let app = Router::new()
         .route("/_host/health", get(gateway::proxy::host_health))
         .route("/_host/restart", post(gateway::proxy::host_restart))
+        .route("/logs", get(core::logging::get_server_logs))
+        .route("/logs/clear", post(core::logging::clear_server_logs))
         .route("/heartbeat", get(features::files::native_heartbeat))
         .route("/info/system", get(features::system::get_system_info))
         .route("/info/disks", get(features::system::get_disks_info))
@@ -139,7 +135,60 @@ async fn main() {
             "/macro/:macro_id/duplicate",
             post(features::macros::duplicate_macro),
         )
+        .route("/ws", get(features::ws_mobile::ws_mobile_handler))
         .route("/ws/ui", get(features::ws_ui::ws_ui_handler))
+        .route("/input/keyboard", post(features::input::send_keyboard_input))
+        .route("/input/mouse/move", post(features::input::move_mouse))
+        .route("/input/mouse/click", post(features::input::click_mouse))
+        .route("/input/mouse/scroll", post(features::input::scroll_mouse))
+        .route(
+            "/desktop-streaming/start",
+            post(features::streaming::start_desktop_streaming),
+        )
+        .route(
+            "/desktop-streaming/stop",
+            post(features::streaming::stop_desktop_streaming),
+        )
+        .route(
+            "/desktop-streaming/stop-all",
+            post(features::streaming::stop_all_desktop_streaming),
+        )
+        .route(
+            "/desktop-streaming/status",
+            get(features::streaming::get_status),
+        )
+        .route(
+            "/desktop-streaming/diagnostics",
+            get(features::streaming::get_diagnostics),
+        )
+        .route(
+            "/desktop-streaming/ferrumcast/versions",
+            get(features::streaming::list_ferrumcast_versions),
+        )
+        .route(
+            "/desktop-streaming/ferrumcast/select",
+            post(features::streaming::select_ferrumcast_version),
+        )
+        .route(
+            "/desktop-streaming/ferrumcast/download",
+            post(features::streaming::download_ferrumcast_version),
+        )
+        .route(
+            "/desktop-streaming/ferrumcast/versions/:tag",
+            delete(features::streaming::delete_ferrumcast_version),
+        )
+        .route(
+            "/desktop-streaming/reset-portal",
+            post(features::streaming::reset_portal),
+        )
+        .route(
+            "/desktop-streaming/input/engine",
+            post(features::streaming::send_engine_input),
+        )
+        .route(
+            "/desktop-streaming/ws",
+            get(features::streaming::desktop_streaming_ws),
+        )
         .route(
             "/pairing/request",
             post(features::pairing::pairing_request),
@@ -366,6 +415,7 @@ async fn main() {
     }
 
     state.shutdown_notify.notify_waiters();
+    state.streaming.stop_engine().await;
     let _ = sup_task.await;
     info!("pclink-host exited cleanly.");
 }

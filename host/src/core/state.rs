@@ -5,10 +5,12 @@ use crate::core::e2ee::E2eeCipher;
 use crate::core::ws_hub::WsHub;
 use crate::features::applications::AppCatalog;
 use crate::features::auth::WebAuthStore;
+use crate::features::input::InputEngine;
 use crate::features::macros::MacroStore;
 use crate::features::media::MediaState;
 use crate::features::pairing::PairingStore;
 use crate::features::shares::ShareStore;
+use crate::features::streaming::StreamingManager;
 use crate::features::system::SystemMonitor;
 use crate::features::transfers::TransferStore;
 use crate::features::utils::UtilityState;
@@ -45,6 +47,8 @@ pub struct AppState {
     pub utils: UtilityState,
     pub apps: AppCatalog,
     pub macros: MacroStore,
+    pub input: InputEngine,
+    pub streaming: StreamingManager,
     pub started_at: Instant,
     pub health: RwLock<HealthSnapshot>,
     pub restart_notify: Notify,
@@ -72,6 +76,8 @@ impl AppState {
         let utils = UtilityState::new();
         let apps = AppCatalog::new(&config.app_data_dir);
         let macros = MacroStore::new(&config.app_data_dir);
+        let input = InputEngine::new();
+        let streaming = StreamingManager::new(&config.app_data_dir);
 
         let health = HealthSnapshot {
             python_healthy: false,
@@ -99,6 +105,8 @@ impl AppState {
             utils,
             apps,
             macros,
+            input,
+            streaming,
             started_at: Instant::now(),
             health: RwLock::new(health),
             restart_notify: Notify::new(),

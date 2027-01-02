@@ -370,10 +370,12 @@ def create_api_app(controller_instance, connected_devices: Dict) -> FastAPI:
             dependencies=MOBILE_API,
         )
 
-    from .routers.desktop_streaming import router as desktop_streaming_router
     from .routers.ai import router as ai_router
 
-    app.include_router(desktop_streaming_router)
+    if not host_managed:
+        from .routers.desktop_streaming import router as desktop_streaming_router
+
+        app.include_router(desktop_streaming_router)
     app.include_router(ai_router)
 
     try:

@@ -398,11 +398,8 @@ async fn execute_step(
             let text = payload
                 .get("text")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| "Missing text".to_string())?
-                .to_string();
-            tokio::task::spawn_blocking(move || type_text(&text))
-                .await
-                .map_err(|e| e.to_string())??;
+                .ok_or_else(|| "Missing text".to_string())?;
+            state.input.type_text(text);
         }
         "input_keys" => {
             let key = payload
@@ -410,8 +407,7 @@ async fn execute_step(
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
                 .or_else(|| payload.get("key").and_then(|v| v.as_str()).filter(|s| !s.is_empty()))
-                .ok_or_else(|| "Missing key".to_string())?
-                .to_string();
+                .ok_or_else(|| "Missing key".to_string())?;
             let modifiers: Vec<String> = payload
                 .get("modifiers")
                 .and_then(|v| v.as_array())
@@ -421,9 +417,7 @@ async fn execute_step(
                         .collect()
                 })
                 .unwrap_or_default();
-            tokio::task::spawn_blocking(move || press_key_combo(&key, &modifiers))
-                .await
-                .map_err(|e| e.to_string())??;
+            state.input.press_key(key, modifiers);
         }
         "clipboard" => {
             let text = payload
@@ -526,227 +520,6 @@ fn open_path_os(path: &Path) {
             .stderr(Stdio::null())
             .spawn();
     }
-}
-
-#[cfg(target_os = "linux")]
-fn type_text(text: &str) -> Result<(), String> {
-    let is_wayland = std::env::var("XDG_SESSION_TYPE")
-        .unwrap_or_default()
-        .eq_ignore_ascii_case("wayland")
-        || std::env::var("WAYLAND_DISPLAY").is_ok_and(|v| !v.is_empty());
-
-    if is_wayland
-        && Command::new("wtype")
-            .arg(text)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    {
-        return Ok(());
-    }
-    if Command::new("xdotool")
-        .args(["type", "--clearmodifiers", "--", text])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-    {
-        return Ok(());
-    }
-    Err("No working keyboard typing tool (wtype/xdotool) found".to_string())
-}
-
-#[cfg(target_os = "linux")]
-fn map_linux_key_name(key_lower: &str) -> &str {
-    match key_lower {
-        "enter" | "return" => "Return",
-        "esc" | "escape" => "Escape",
-        "tab" => "Tab",
-        "space" => "space",
-        "backspace" => "BackSpace",
-        "delete" => "Delete",
-        "up" => "Up",
-        "down" => "Down",
-        "left" => "Left",
-        "right" => "Right",
-        "home" => "Home",
-        "end" => "End",
-        "pageup" => "Prior",
-        "pagedown" => "Next",
-        other => other,
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn press_key_combo(key: &str, modifiers: &[String]) -> Result<(), String> {
-    let key_lower = key.to_ascii_lowercase();
-    let mapped_key = map_linux_key_name(&key_lower);
-    let is_wayland = std::env::var("XDG_SESSION_TYPE")
-        .unwrap_or_default()
-        .eq_ignore_ascii_case("wayland")
-        || std::env::var("WAYLAND_DISPLAY").is_ok_and(|v| !v.is_empty());
-
-    if is_wayland {
-        let mut args: Vec<String> = Vec::new();
-        for m in modifiers {
-            let wm = match m.to_ascii_lowercase().as_str() {
-                "ctrl" | "control" => "ctrl",
-                "shift" => "shift",
-                "alt" => "alt",
-                "win" | "cmd" | "super" | "meta" => "logo",
-                _ => continue,
-            };
-            args.push("-M".to_string());
-            args.push(wm.to_string());
-        }
-        args.push("-k".to_string());
-        args.push(mapped_key.to_string());
-        for m in modifiers.iter().rev() {
-            let wm = match m.to_ascii_lowercase().as_str() {
-                "ctrl" | "control" => "ctrl",
-                "shift" => "shift",
-                "alt" => "alt",
-                "win" | "cmd" | "super" | "meta" => "logo",
-                _ => continue,
-            };
-            args.push("-m".to_string());
-            args.push(wm.to_string());
-        }
-        if Command::new("wtype")
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-        {
-            return Ok(());
-        }
-    }
-
-    let mut combo: Vec<String> = modifiers
-        .iter()
-        .filter_map(|m| match m.to_ascii_lowercase().as_str() {
-            "ctrl" | "control" => Some("ctrl".to_string()),
-            "shift" => Some("shift".to_string()),
-            "alt" => Some("alt".to_string()),
-            "win" | "cmd" | "super" | "meta" => Some("super".to_string()),
-            _ => None,
-        })
-        .collect();
-    combo.push(mapped_key.to_string());
-    if Command::new("xdotool")
-        .args(["key", "--clearmodifiers", &combo.join("+")])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-    {
-        return Ok(());
-    }
-    Err("No working key injection tool (wtype/xdotool) found".to_string())
-}
-
-#[cfg(target_os = "windows")]
-fn type_text(text: &str) -> Result<(), String> {
-    let ok = Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait($env:PCLINK_MACRO_TEXT)",
-        ])
-        .env("PCLINK_MACRO_TEXT", text)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    if ok {
-        Ok(())
-    } else {
-        Err("Failed to type text via SendKeys".to_string())
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn press_key_combo(key: &str, modifiers: &[String]) -> Result<(), String> {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        keybd_event, KEYEVENTF_KEYUP, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
-        VK_F1, VK_F10, VK_F11, VK_F12, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9,
-        VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT,
-        VK_SPACE, VK_TAB, VK_UP,
-    };
-
-    let mut mod_vks = Vec::new();
-    for m in modifiers {
-        let vk = match m.to_ascii_lowercase().as_str() {
-            "ctrl" | "control" => VK_CONTROL.0 as u8,
-            "shift" => VK_SHIFT.0 as u8,
-            "alt" => VK_MENU.0 as u8,
-            "win" | "cmd" | "super" | "meta" => VK_LWIN.0 as u8,
-            _ => continue,
-        };
-        mod_vks.push(vk);
-    }
-
-    let vk = match key.to_ascii_lowercase().as_str() {
-        "enter" | "return" => VK_RETURN.0 as u8,
-        "esc" | "escape" => VK_ESCAPE.0 as u8,
-        "tab" => VK_TAB.0 as u8,
-        "space" => VK_SPACE.0 as u8,
-        "backspace" => VK_BACK.0 as u8,
-        "delete" => VK_DELETE.0 as u8,
-        "up" => VK_UP.0 as u8,
-        "down" => VK_DOWN.0 as u8,
-        "left" => VK_LEFT.0 as u8,
-        "right" => VK_RIGHT.0 as u8,
-        "home" => VK_HOME.0 as u8,
-        "end" => VK_END.0 as u8,
-        "pageup" => VK_PRIOR.0 as u8,
-        "pagedown" => VK_NEXT.0 as u8,
-        "f1" => VK_F1.0 as u8,
-        "f2" => VK_F2.0 as u8,
-        "f3" => VK_F3.0 as u8,
-        "f4" => VK_F4.0 as u8,
-        "f5" => VK_F5.0 as u8,
-        "f6" => VK_F6.0 as u8,
-        "f7" => VK_F7.0 as u8,
-        "f8" => VK_F8.0 as u8,
-        "f9" => VK_F9.0 as u8,
-        "f10" => VK_F10.0 as u8,
-        "f11" => VK_F11.0 as u8,
-        "f12" => VK_F12.0 as u8,
-        other if other.len() == 1 => other.as_bytes()[0].to_ascii_uppercase(),
-        other => return Err(format!("Unsupported key: {other}")),
-    };
-
-    unsafe {
-        for &m in &mod_vks {
-            keybd_event(m, 0, Default::default(), 0);
-        }
-        keybd_event(vk, 0, Default::default(), 0);
-        std::thread::sleep(Duration::from_millis(20));
-        keybd_event(vk, 0, KEYEVENTF_KEYUP, 0);
-        for &m in mod_vks.iter().rev() {
-            keybd_event(m, 0, KEYEVENTF_KEYUP, 0);
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
-fn type_text(_text: &str) -> Result<(), String> {
-    Err("input_text is not yet supported on this platform".to_string())
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
-fn press_key_combo(_key: &str, _modifiers: &[String]) -> Result<(), String> {
-    Err("input_keys is not yet supported on this platform".to_string())
 }
 
 fn available_actions_json() -> Vec<serde_json::Value> {
